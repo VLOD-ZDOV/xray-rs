@@ -162,6 +162,8 @@ async fn idle_carrier_receive_follows_rebind_and_releases_old_sockets() {
                 carrier: watch::channel(None).0,
                 masks: None,
                 reserved: [0; 3],
+                amnezia: None,
+                cps_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 listen_addr: None,
             };
             let (send, mut receive) = factory

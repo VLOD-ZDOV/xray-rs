@@ -8,7 +8,7 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
 };
@@ -32,6 +32,8 @@ pub(crate) struct Factory {
     /// `finalmask.udp`, which takes one socket to the one peer.
     pub(crate) masks: Option<Masks>,
     pub(crate) reserved: [u8; 3],
+    pub(crate) amnezia: Option<Arc<crate::AmneziaConfig>>,
+    pub(crate) cps_counter: Arc<AtomicU32>,
     /// A server binds its one socket here; a client binds any port.
     pub(crate) listen_addr: Option<SocketAddr>,
 }
@@ -57,6 +59,8 @@ pub(crate) struct Udp {
     previous: Option<(Arc<Sockets>, tokio::time::Instant)>,
     stop: Stop,
     reserved: [u8; 3],
+    amnezia: Option<Arc<crate::AmneziaConfig>>,
+    cps_counter: Arc<AtomicU32>,
 }
 impl Factory {
     /// Publish a complete, protected socket set in one step. The engine and its
@@ -159,6 +163,8 @@ impl UdpTransportFactory for Factory {
             previous: None,
             stop: self.stop.clone(),
             reserved: self.reserved,
+            amnezia: self.amnezia.clone(),
+            cps_counter: Arc::clone(&self.cps_counter),
         };
         Ok((udp.clone(), udp))
     }
@@ -172,8 +178,12 @@ impl UdpSend for Udp {
         16
     }
     async fn send_to(&self, mut packet: Packet, destination: SocketAddr) -> io::Result<()> {
+        let modifies_headers = self
+            .amnezia
+            .as_ref()
+            .is_some_and(|a| a.modifies_wire_headers());
         // Bytes 1..4 of every WireGuard message are reserved and zero on the wire.
-        if self.reserved != [0; 3] && packet.len() >= 4 {
+        if !modifies_headers && self.reserved != [0; 3] && packet.len() >= 4 {
             packet[1..4].copy_from_slice(&self.reserved);
         }
         // The ready path must retain Tokio's cooperative scheduling budget.
@@ -182,6 +192,10 @@ impl UdpSend for Udp {
         if self.stop.is_closed() {
             return Err(closed());
         }
+        let is_handshake_init = packet.len() >= 4 && packet[0] == 1;
+        let obfuscated = self.amnezia.as_ref().and_then(|a| a.obfuscate_tx(&packet));
+        let wire_bytes: &[u8] = obfuscated.as_deref().unwrap_or(&packet);
+
         let sockets = self.carrier.borrow().as_ref().ok_or_else(closed)?.clone();
         let socket = match &*sockets {
             Sockets::Plain(sockets) => sockets[usize::from(destination.is_ipv6())]
@@ -197,7 +211,7 @@ impl UdpSend for Udp {
             Sockets::Masked(socket) if socket.peer() == destination => {
                 return tokio::select! { biased;
                     _ = self.stop.cancelled() => Err(closed()),
-                    result = socket.send(&packet) => result,
+                    result = socket.send(wire_bytes) => result,
                 };
             }
             Sockets::Masked(_) => {
@@ -207,8 +221,18 @@ impl UdpSend for Udp {
                 ))
             }
         };
-        match socket.try_send_to(&packet, destination) {
-            Ok(n) if n == packet.len() => return Ok(()),
+        if is_handshake_init {
+            if let Some(awg) = &self.amnezia {
+                for cps in awg.render_cps_packets(&self.cps_counter) {
+                    let _ = socket.try_send_to(&cps, destination);
+                }
+                for junk in awg.generate_junk_packets() {
+                    let _ = socket.try_send_to(&junk, destination);
+                }
+            }
+        }
+        match socket.try_send_to(wire_bytes, destination) {
+            Ok(n) if n == wire_bytes.len() => return Ok(()),
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -220,8 +244,8 @@ impl UdpSend for Udp {
         }
         tokio::select! { biased;
             _ = self.stop.cancelled() => Err(closed()),
-            result = socket.send_to(&packet, destination) => {
-                if result? != packet.len() { return Err(io::Error::new(io::ErrorKind::WriteZero, "short WireGuard datagram")); }
+            result = socket.send_to(wire_bytes, destination) => {
+                if result? != wire_bytes.len() { return Err(io::Error::new(io::ErrorKind::WriteZero, "short WireGuard datagram")); }
                 Ok(())
             }
         }
@@ -291,11 +315,28 @@ impl UdpRecv for Udp {
                         }
                     }
                     std::task::Poll::Pending
-                }) => break result?,
+                }) => {
+                    let (raw_n, source) = result?;
+                    if let Some(awg) = &self.amnezia {
+                        if let Some(new_len) = awg.deobfuscate_rx(&mut packet, raw_n) {
+                            break (new_len, source);
+                        }
+                        // Unrecognized server junk datagram; yield budget and read next packet.
+                        tokio::task::consume_budget().await;
+                    } else {
+                        break (raw_n, source);
+                    }
+                }
             }
         };
         packet.truncate(n);
-        if self.reserved != [0; 3] && packet.len() >= 4 {
+        if !self
+            .amnezia
+            .as_ref()
+            .is_some_and(|a| a.modifies_wire_headers())
+            && self.reserved != [0; 3]
+            && packet.len() >= 4
+        {
             packet[1..4].fill(0);
         }
         Ok((packet, source))
@@ -447,6 +488,8 @@ mod udp_ready_send_tests {
             previous: None,
             stop: Stop::new(),
             reserved: [0; 3],
+            amnezia: None,
+            cps_counter: Arc::new(AtomicU32::new(0)),
         };
         (carrier, udp, local)
     }

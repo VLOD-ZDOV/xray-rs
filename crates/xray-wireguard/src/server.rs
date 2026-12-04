@@ -93,6 +93,8 @@ impl Server {
             carrier: watch::channel(None).0,
             masks: None,
             reserved: config.reserved,
+            amnezia: None,
+            cps_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             listen_addr: Some(config.listen_addr),
         };
 

@@ -38,6 +38,7 @@ pub struct WgOutbound {
     peers: Vec<Peer>,
     mtu: u16,
     reserved: [u8; 3],
+    amnezia: Option<Arc<xray_wireguard::AmneziaConfig>>,
     prefer_v6: bool,
     sockopt: Option<Arc<crate::config::SockoptSettings>>,
     client: Mutex<Option<Client>>,
@@ -126,6 +127,7 @@ impl WgOutbound {
         }
         let reserved = parse_reserved(settings.get("reserved"))
             .ok_or_else(|| err("reserved must be 3 bytes".into()))?;
+        let amnezia = parse_amnezia(settings).map_err(err)?.map(Arc::new);
         let strategy = str_field(settings, "domainStrategy").to_ascii_lowercase();
         let sockopt = crate::config::parse_sockopt(
             outbound
@@ -141,6 +143,7 @@ impl WgOutbound {
             peers,
             mtu,
             reserved,
+            amnezia,
             prefer_v6: strategy.contains("v6v4") || strategy.ends_with("ipv6"),
             sockopt,
             client: Mutex::new(None),
@@ -216,6 +219,7 @@ impl WgOutbound {
         }
         let options = Options {
             reserved: self.reserved,
+            amnezia: self.amnezia.clone(),
             tcp_flows: TCP_FLOWS,
             pending_opens: PENDING_OPENS,
         };
@@ -340,6 +344,111 @@ fn strings(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+fn parse_awg_u16(src: &Value, key: &str) -> Result<Option<u16>, String> {
+    let Some(v) = src.get(key) else {
+        return Ok(None);
+    };
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let num = n
+                .as_u64()
+                .ok_or_else(|| format!("invalid {key}: expected unsigned integer"))?;
+            u16::try_from(num)
+                .map(Some)
+                .map_err(|_| format!("{key} out of range"))
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<u16>()
+                    .map(Some)
+                    .map_err(|_| format!("invalid {key} value {s:?}"))
+            }
+        }
+        _ => Err(format!("invalid {key} type")),
+    }
+}
+
+fn parse_awg_header(src: &Value, key: &str) -> Result<Option<xray_wireguard::HeaderRange>, String> {
+    let Some(v) = src.get(key) else {
+        return Ok(None);
+    };
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let num = n
+                .as_u64()
+                .ok_or_else(|| format!("invalid {key}: expected unsigned integer"))?;
+            let val = u32::try_from(num).map_err(|_| format!("{key} out of range"))?;
+            Ok(Some(xray_wireguard::HeaderRange::exact(val)))
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                xray_wireguard::HeaderRange::parse(t).map(Some)
+            }
+        }
+        _ => Err(format!("invalid {key} type")),
+    }
+}
+
+fn parse_amnezia(settings: &Value) -> Result<Option<xray_wireguard::AmneziaConfig>, String> {
+    let src = settings
+        .get("amnezia")
+        .filter(|v| v.is_object())
+        .unwrap_or(settings);
+    let mut cfg = xray_wireguard::AmneziaConfig::default();
+    let mut seen = false;
+
+    macro_rules! read_u16 {
+        ($field:ident, $key:expr) => {
+            if let Some(v) = parse_awg_u16(src, $key)? {
+                cfg.$field = v;
+                seen = true;
+            }
+        };
+    }
+    read_u16!(jc, "jc");
+    read_u16!(jmin, "jmin");
+    read_u16!(jmax, "jmax");
+    read_u16!(s1, "s1");
+    read_u16!(s2, "s2");
+    read_u16!(s3, "s3");
+    read_u16!(s4, "s4");
+
+    macro_rules! read_hdr {
+        ($field:ident, $key:expr) => {
+            if let Some(v) = parse_awg_header(src, $key)? {
+                cfg.$field = v;
+                seen = true;
+            }
+        };
+    }
+    read_hdr!(h1, "h1");
+    read_hdr!(h2, "h2");
+    read_hdr!(h3, "h3");
+    read_hdr!(h4, "h4");
+
+    for (idx, key) in ["i1", "i2", "i3", "i4", "i5"].into_iter().enumerate() {
+        let s = str_field(src, key).trim();
+        if !s.is_empty() {
+            cfg.cps_packets[idx] = Some(xray_wireguard::parse_cps_template(s)?);
+            seen = true;
+        }
+    }
+
+    if !seen || !cfg.is_active() {
+        return Ok(None);
+    }
+    cfg.validate()?;
+    Ok(Some(cfg))
+}
+
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
@@ -377,5 +486,52 @@ mod tests {
         assert_eq!(parse_reserved(None), Some([0; 3]));
         assert_eq!(parse_reserved(Some(&json!([1, 2]))), None);
         assert_eq!(parse_reserved(Some(&json!([1, 2, 300]))), None);
+    }
+
+    #[test]
+    fn parses_amnezia_wg_and_plain_wg_junk_settings() {
+        let awg = json!({
+            "secretKey": "cKE7LmCF61IhqqABGhvJ44jWXp8fKymcMAEVAzbDF2k=",
+            "address": ["10.8.0.2/32"],
+            "peers": [{"publicKey": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=", "endpoint": "198.51.100.2:51820"}],
+            "jc": 4,
+            "jmin": 40,
+            "jmax": 70,
+            "s1": 15,
+            "s2": 20,
+            "s3": 8,
+            "s4": 12,
+            "h1": "1000-1999",
+            "h2": 2000,
+            "h3": 3000,
+            "h4": 4000,
+            "i1": "<b 0xc0a80101><r 4>"
+        });
+        let parsed = WgOutbound::parse("awg", &awg).unwrap();
+        let cfg = parsed.amnezia.expect("amnezia enabled");
+        assert!(cfg.modifies_wire_headers());
+        assert_eq!(cfg.jc, 4);
+        assert_eq!(cfg.s1, 15);
+        assert_eq!(
+            cfg.h1,
+            xray_wireguard::HeaderRange {
+                min: 1000,
+                max: 1999
+            }
+        );
+        assert!(cfg.cps_packets[0].is_some());
+
+        let wg_junk = json!({
+            "secretKey": "cKE7LmCF61IhqqABGhvJ44jWXp8fKymcMAEVAzbDF2k=",
+            "address": ["10.8.0.2/32"],
+            "peers": [{"publicKey": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=", "endpoint": "198.51.100.2:51820"}],
+            "jc": 5,
+            "jmin": 40,
+            "jmax": 70
+        });
+        let parsed_junk = WgOutbound::parse("wg-junk", &wg_junk).unwrap();
+        let junk_cfg = parsed_junk.amnezia.expect("junk enabled");
+        assert!(junk_cfg.is_active());
+        assert!(!junk_cfg.modifies_wire_headers());
     }
 }

@@ -148,11 +148,13 @@ impl Drop for Owner {
 
 /// Device knobs beyond the WireGuard config. Defaults suit a single mobile
 /// user; a server relaying many clients needs more concurrent TCP flows.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Options {
     /// Xray's `reserved` bytes stamped into every outgoing message header
     /// (Cloudflare WARP uses them as a client id).
     pub reserved: [u8; 3],
+    /// Optional AmneziaWG / WireGuard junk-packet configuration.
+    pub amnezia: Option<Arc<crate::AmneziaConfig>>,
     /// Concurrent TCP flows; further connects fail with `Error::Busy`.
     pub tcp_flows: usize,
     /// Opens queued for the stack before connects fail with `Error::Busy`.
@@ -162,6 +164,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             reserved: [0; 3],
+            amnezia: None,
             tcp_flows: FlowLimits::default().tcp(),
             pending_opens: COMMAND_QUEUE,
         }
@@ -278,10 +281,14 @@ impl Client {
     ) -> Result<Self, Error> {
         let Options {
             reserved,
+            amnezia,
             tcp_flows: _,
             pending_opens,
         } = options;
         config.validate()?;
+        if let Some(awg) = &amnezia {
+            awg.validate().map_err(|_| Error::Configuration)?;
+        }
         if let Some(masks) = &masks {
             if config.peers.len() != 1 || xray_transport::MaskedUdpSocket::validate(masks).is_err()
             {
@@ -334,6 +341,8 @@ impl Client {
                 peer: config.peers[0].endpoint,
             }),
             reserved,
+            amnezia: amnezia.filter(|a| a.is_active()),
+            cps_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             listen_addr: None,
         };
         let mut device_limits = gotatun::device::DeviceLimits::mobile();
