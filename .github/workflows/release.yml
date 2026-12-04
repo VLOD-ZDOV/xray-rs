@@ -100,14 +100,90 @@ jobs:
     needs: [build, test-arm64]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Generate release notes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+          def try_git(*args):
+              try:
+                  return git(*args)
+              except subprocess.CalledProcessError:
+                  return ""
+
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+
+          notes = ""
+          compare = ""
+          log_range = "-n 10 HEAD"
+
+          if ref.startswith("refs/tags/"):
+              tag = ref_name
+              if try_git("cat-file", "-t", f"refs/tags/{tag}") == "tag":
+                  notes = try_git("for-each-ref", "--format=%(contents)", f"refs/tags/{tag}")
+              if not notes:
+                  prev = try_git("describe", "--tags", "--abbrev=0", "--match", "v*", f"{tag}^")
+                  if prev:
+                      log_range = f"{prev}..HEAD"
+                      if repo:
+                          compare = f"**Full Changelog**: {server_url}/{repo}/compare/{prev}...{tag}"
+          else:
+              last_tag = try_git("describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD")
+              if last_tag:
+                  ahead = try_git("rev-list", "--count", f"{last_tag}..HEAD")
+                  if ahead and int(ahead) > 0:
+                      log_range = f"{last_tag}..HEAD"
+                      if repo:
+                          compare = f"**Full Changelog**: {server_url}/{repo}/compare/{last_tag}...main"
+                  else:
+                      prev_tag = try_git("describe", "--tags", "--abbrev=0", "--match", "v*", f"{last_tag}^")
+                      if prev_tag:
+                          log_range = f"{prev_tag}..{last_tag}"
+                          if repo:
+                              compare = f"**Full Changelog**: {server_url}/{repo}/compare/{prev_tag}...{last_tag}"
+
+          if not notes:
+              raw = git("log", "--first-parent", "--no-decorate", "--format=%s%x1f%b%x1e", *log_range.split())
+              lines = ["## What's Changed", ""]
+              for rec in raw.split("\x1e"):
+                  rec = rec.strip()
+                  if not rec:
+                      continue
+                  parts = rec.split("\x1f", 1)
+                  subj = parts[0].strip()
+                  body = parts[1].strip() if len(parts) > 1 else ""
+                  lines.append(f"- **{subj}**")
+                  for bline in body.splitlines():
+                      bline = bline.strip()
+                      if bline:
+                          lines.append(f"  {bline}")
+              if compare:
+                  lines.extend(["", compare])
+              notes = "\n".join(lines) + "\n"
+
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes.rstrip() + "\n")
+          PY
       - name: Publish Tagged Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release-notes.md
           files: dist/*
       - name: Publish Rolling Latest Release
         if: github.ref == 'refs/heads/main'
@@ -115,6 +191,7 @@ jobs:
         with:
           tag_name: latest
           name: "Latest Release (main)"
+          body_path: release-notes.md
           prerelease: false
           make_latest: true
           files: dist/*
