@@ -200,9 +200,14 @@ static XUDP_MANAGER: std::sync::LazyLock<
 /// Expires the worker only when the closing session still owns the downlink,
 /// so a stale session cannot detach a connection that took the flow over.
 fn detach_xudp(gid: [u8; 8], id: u16, out: &mpsc::Sender<Bytes>) {
-    let mgr = XUDP_MANAGER.read().unwrap();
+    let mgr = XUDP_MANAGER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(state) = mgr.get(&gid) {
-        let mut link = state.downlink.write().unwrap();
+        let mut link = state
+            .downlink
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*link {
             Some((cur, tx)) if *cur == id && tx.same_channel(out) => {}
             _ => return,
@@ -319,7 +324,9 @@ where
                     };
                     if let (true, Some(gid)) = (udp, frame.global_id) {
                         let existing = {
-                            let mut mgr = XUDP_MANAGER.write().unwrap();
+                            let mut mgr = XUDP_MANAGER
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let now = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs())
@@ -329,7 +336,10 @@ where
                                 exp == 0 || now < exp
                             });
                             if let Some(s) = mgr.get(&gid) {
-                                *s.downlink.write().unwrap() = Some((frame.id, out_tx.clone()));
+                                *s.downlink
+                                    .write()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some((frame.id, out_tx.clone()));
                                 s.expire_at.store(0, std::sync::atomic::Ordering::Relaxed);
                                 Some(s.clone())
                             } else {
@@ -375,7 +385,9 @@ where
                             expire_at: expire_at.clone(),
                         });
                         {
-                            let mut mgr = XUDP_MANAGER.write().unwrap();
+                            let mut mgr = XUDP_MANAGER
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             mgr.insert(gid, state);
                         }
                         tokio::spawn(xudp_worker(
@@ -623,12 +635,17 @@ async fn xudp_worker(
                 dial.traffic.down(n);
                 last_active.store(unix_secs(), std::sync::atomic::Ordering::Relaxed);
 
-                let current_downlink = downlink.read().unwrap().clone();
+                let current_downlink = downlink
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 if let Some((id, ref out)) = current_downlink {
                     let frame =
                         encode_frame(id, STATUS_KEEP, OPTION_DATA, Some(from), Some(&buf[..n]));
                     if out.send(frame).await.is_err() {
-                        *downlink.write().unwrap() = None;
+                        *downlink
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                         expire_at.store(now + 60, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
@@ -643,7 +660,9 @@ async fn xudp_worker(
     if let Err(e) = &result {
         crate::log::debug!("mux xudp worker {gid:?} ended: {e}");
     }
-    let mut mgr = XUDP_MANAGER.write().unwrap();
+    let mut mgr = XUDP_MANAGER
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if mgr
         .get(&gid)
         .is_some_and(|s| Arc::ptr_eq(&s.downlink, &downlink))

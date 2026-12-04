@@ -2798,7 +2798,7 @@ async fn handle_handler(
                 .router()
                 .outbounds
                 .read()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains_key(&tag)
             {
                 return status(UNKNOWN, &format!("existing tag found: {tag}"));
@@ -3304,6 +3304,7 @@ mod tests {
             router,
             sniffing: Default::default(),
             fallbacks: Vec::new(),
+            fallback_index: Default::default(),
             vmess_filter: Arc::new(std::sync::Mutex::new(
                 xray_proxy::vmess::server::AuthIdFilter::default_vmess(),
             )),
@@ -3749,6 +3750,7 @@ mod tests {
                 ),
                 xver: 1,
             }],
+            fallback_index: Default::default(),
             vmess_filter: Arc::new(std::sync::Mutex::new(
                 xray_proxy::vmess::server::AuthIdFilter::default_vmess(),
             )),

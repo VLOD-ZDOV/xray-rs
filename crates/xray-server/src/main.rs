@@ -36,6 +36,7 @@ mod penetrating_tls;
 mod policy;
 mod process;
 mod proxy_proto;
+mod quic_sniff;
 mod raw_sockopt;
 mod reality;
 mod routing;
@@ -526,6 +527,7 @@ pub(crate) async fn start_inbound(
         hysteria_users: RwLock::new(inbound.hysteria_users.clone()),
         router: router.clone(),
         sniffing: inbound.sniffing.clone(),
+        fallback_index: crate::fallback::FallbackIndex::new(inbound.fallbacks.clone()),
         fallbacks: inbound.fallbacks.clone(),
         vmess_filter: Arc::new(std::sync::Mutex::new(
             xray_proxy::vmess::server::AuthIdFilter::default_vmess(),
@@ -1950,7 +1952,9 @@ impl ManagedCert {
 /// one per interval; a failed one keeps the old staple.
 fn spawn_ocsp_stapling(resolver: &Arc<SniCheckingResolver>, index: usize) {
     let interval = {
-        let cert = resolver.encipherment_certs[index].read().unwrap();
+        let cert = resolver.encipherment_certs[index]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cert.one_time_loading || cert.ocsp_stapling == 0 {
             return;
         }
@@ -1966,13 +1970,15 @@ fn spawn_ocsp_stapling(resolver: &Arc<SniCheckingResolver>, index: usize) {
             };
             let chain = resolver.encipherment_certs[index]
                 .read()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .certified_key
                 .cert
                 .clone();
             match ocsp::fetch(&chain).await {
                 Ok(staple) => {
-                    let mut cert = resolver.encipherment_certs[index].write().unwrap();
+                    let mut cert = resolver.encipherment_certs[index]
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     // A reload during the fetch replaced the chain the staple belongs to.
                     if cert.certified_key.cert != chain {
                         continue;
@@ -1991,7 +1997,10 @@ fn spawn_ocsp_stapling(resolver: &Arc<SniCheckingResolver>, index: usize) {
     // what waits here. Inbounds added through the API spawn at once.
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => drop(runtime.spawn(task)),
-        Err(_) => OCSP_TASKS.lock().unwrap().push(Box::pin(task)),
+        Err(_) => OCSP_TASKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Box::pin(task)),
     }
 }
 
@@ -2000,10 +2009,16 @@ type OcspTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 static OCSP_TASKS: std::sync::Mutex<Vec<OcspTask>> = std::sync::Mutex::new(Vec::new());
 
 fn start_ocsp_stapling() {
-    for task in OCSP_TASKS.lock().unwrap().drain(..) {
+    for task in OCSP_TASKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .drain(..)
+    {
         tokio::spawn(task);
     }
 }
+
+const MAX_ISSUED_CERT_CACHE: usize = 4096;
 
 struct ManagedCa {
     ca_cert_der: Vec<u8>,
@@ -2018,16 +2033,17 @@ impl ManagedCa {
         sni: &str,
         provider: &rustls::crypto::CryptoProvider,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        if let Some(cached) = self.issued_cache.get(sni) {
+        let key = sni.to_ascii_lowercase();
+        if let Some(cached) = self.issued_cache.get(&key) {
             return Some(cached.clone());
         }
         let ca_key = rcgen::KeyPair::from_pem(&self.ca_key_pem).ok()?;
         let der = CertificateDer::from(self.ca_cert_der.clone());
         let issuer = rcgen::Issuer::from_ca_cert_der(&der, ca_key).ok()?;
-        let mut params = rcgen::CertificateParams::new(vec![sni.to_string()]).ok()?;
+        let mut params = rcgen::CertificateParams::new(vec![key.clone()]).ok()?;
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, sni);
+            .push(rcgen::DnType::CommonName, &key);
         params.use_authority_key_identifier_extension = true;
         params
             .key_usages
@@ -2044,7 +2060,10 @@ impl ManagedCa {
         let key_der = PrivateKeyDer::Pkcs8(ee_key.serialize_der().into());
         let signing_key = provider.key_provider.load_private_key(key_der).ok()?;
         let certified = Arc::new(rustls::sign::CertifiedKey::new(chain, signing_key));
-        self.issued_cache.insert(sni.to_string(), certified.clone());
+        if self.issued_cache.len() >= MAX_ISSUED_CERT_CACHE {
+            self.issued_cache.clear();
+        }
+        self.issued_cache.insert(key, certified.clone());
         Some(certified)
     }
 }

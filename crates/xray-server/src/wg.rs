@@ -6,7 +6,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -21,6 +21,7 @@ const DEFAULT_MTU: u16 = 1420;
 const TCP_FLOWS: usize = 4096;
 const PENDING_OPENS: usize = 512;
 const BUSY_WARN_INTERVAL_SECS: u64 = 60;
+const ENDPOINT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl std::fmt::Debug for WgOutbound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -200,7 +201,18 @@ impl WgOutbound {
                 Ok(ip) => Host::Ip(ip),
                 Err(_) => Host::Domain(peer.endpoint.0.clone()),
             };
-            endpoints.push(resolve_all(&host, peer.endpoint.1).await?[0]);
+            let resolved = tokio::time::timeout(
+                ENDPOINT_RESOLVE_TIMEOUT,
+                resolve_all(&host, peer.endpoint.1),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "wireguard endpoint resolution timed out",
+                )
+            })??;
+            endpoints.push(resolved[0]);
         }
         let options = Options {
             reserved: self.reserved,

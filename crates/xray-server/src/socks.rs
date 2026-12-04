@@ -113,7 +113,10 @@ impl SocksOutbound {
     }
 
     pub fn set_chained_connector(&self, connector: Arc<dyn xray_transport::ResolvedTcpConnector>) {
-        *self.chained_connector.write().unwrap() = Some(connector);
+        *self
+            .chained_connector
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(connector);
     }
 
     pub async fn connect(
@@ -200,7 +203,11 @@ impl SocksOutbound {
     }
 
     async fn dial(&self) -> io::Result<Box<dyn crate::outbound::Stream>> {
-        let chained = self.chained_connector.read().unwrap().clone();
+        let chained = self
+            .chained_connector
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(connector) = chained {
             let target = xray_routing::Target::new(
                 match &self.server.0 {

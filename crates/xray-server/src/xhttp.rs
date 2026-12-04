@@ -543,12 +543,12 @@ impl Handler {
         if !s.no_sse_header {
             response = response.header(CONTENT_TYPE, "text/event-stream");
         }
-        let resp = h3_response(response, StatusCode::OK);
-        if stream.send_response(resp).await.is_err() {
-            return;
-        }
 
         if session_id.is_empty() {
+            let resp = h3_response(response, StatusCode::OK);
+            if stream.send_response(resp).await.is_err() {
+                return;
+            }
             let (mut uplink_writer, uplink_reader) = tokio::io::duplex(PIPE_SIZE);
             let (downlink_writer, mut downlink_reader) = tokio::io::duplex(PIPE_SIZE);
 
@@ -578,7 +578,13 @@ impl Handler {
             });
 
             let mut buf = BytesMut::with_capacity(32 * 1024);
-            while let Ok(n) = downlink_reader.read_buf(&mut buf).await {
+            loop {
+                if buf.capacity() < 8 * 1024 {
+                    buf.reserve(32 * 1024);
+                }
+                let Ok(n) = downlink_reader.read_buf(&mut buf).await else {
+                    break;
+                };
                 if n == 0 {
                     break;
                 }
@@ -599,12 +605,20 @@ impl Handler {
             let _ = stream.finish().await;
             return;
         };
-        session.connected.store(true, Ordering::Relaxed);
         let Some(uplink) = lock(&session.uplink).take() else {
             let _ = stream.send_response(h3_status(StatusCode::CONFLICT)).await;
             let _ = stream.finish().await;
             return;
         };
+        session.connected.store(true, Ordering::Relaxed);
+
+        let resp = h3_response(response, StatusCode::OK);
+        if stream.send_response(resp).await.is_err() {
+            session.close();
+            self.remove(&session_id, &session);
+            return;
+        }
+        let _close = CloseOnDrop(session.clone());
 
         let (downlink, mut downlink_reader) = tokio::io::duplex(PIPE_SIZE);
         let this = self.clone();
@@ -618,7 +632,13 @@ impl Handler {
         });
 
         let mut buf = BytesMut::with_capacity(32 * 1024);
-        while let Ok(n) = downlink_reader.read_buf(&mut buf).await {
+        loop {
+            if buf.capacity() < 8 * 1024 {
+                buf.reserve(32 * 1024);
+            }
+            let Ok(n) = downlink_reader.read_buf(&mut buf).await else {
+                break;
+            };
             if n == 0 {
                 break;
             }
@@ -628,6 +648,7 @@ impl Handler {
             }
         }
         let _ = stream.finish().await;
+        self.remove(&session_id, &session);
     }
 
     fn response_headers<B>(&self, req: &Request<B>) -> http::response::Builder {
@@ -867,14 +888,22 @@ impl Drop for CloseOnDrop {
 }
 
 fn reader_body(reader: DuplexStream, on_drop: Option<CloseOnDrop>) -> Body {
-    let stream =
-        futures_util::stream::unfold((reader, on_drop), |(mut reader, on_drop)| async move {
-            let mut buf = BytesMut::with_capacity(32 * 1024);
+    let buf = BytesMut::with_capacity(32 * 1024);
+    let stream = futures_util::stream::unfold(
+        (reader, buf, on_drop),
+        |(mut reader, mut buf, on_drop)| async move {
+            if buf.capacity() < 8 * 1024 {
+                buf.reserve(32 * 1024);
+            }
             match reader.read_buf(&mut buf).await {
-                Ok(n) if n > 0 => Some((Ok(Frame::data(buf.freeze())), (reader, on_drop))),
+                Ok(n) if n > 0 => Some((
+                    Ok(Frame::data(buf.split().freeze())),
+                    (reader, buf, on_drop),
+                )),
                 _ => None,
             }
-        });
+        },
+    );
     BodyExt::boxed(StreamBody::new(stream))
 }
 

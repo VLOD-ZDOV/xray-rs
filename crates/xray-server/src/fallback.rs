@@ -32,26 +32,19 @@ impl TlsInfo {
     }
 }
 
-type PathMap<'a> = HashMap<&'a str, &'a Fallback>;
-type AlpnMap<'a> = HashMap<&'a str, PathMap<'a>>;
+type PathIndexMap<'a> = HashMap<&'a str, usize>;
+type AlpnIndexMap<'a> = HashMap<&'a str, PathIndexMap<'a>>;
+type NameIndexMap<'a> = HashMap<&'a str, AlpnIndexMap<'a>>;
 
-/// Picks the fallback as Xray's VLESS and Trojan inbounds do: by `name`
-/// (the longest one the SNI contains), then `alpn`, then the request
-/// `path`, each falling back to the empty entry. Entries without a name or
-/// alpn fill the gaps of the others, as Xray merges its fallback maps.
-pub fn find_fallback<'a>(
-    fallbacks: &'a [Fallback],
-    tls: &TlsInfo,
-    first: &[u8],
-) -> Option<&'a Fallback> {
-    let mut napfb: HashMap<&str, AlpnMap<'a>> = HashMap::new();
-    for fb in fallbacks {
+fn build_merged_indices(fallbacks: &[Fallback]) -> NameIndexMap<'_> {
+    let mut napfb: NameIndexMap<'_> = HashMap::new();
+    for (idx, fb) in fallbacks.iter().enumerate() {
         napfb
             .entry(fb.name.as_str())
             .or_default()
             .entry(fb.alpn.as_str())
             .or_default()
-            .insert(fb.path.as_str(), fb);
+            .insert(fb.path.as_str(), idx);
     }
     let default = napfb.get("").cloned();
     if let Some(default) = &default {
@@ -64,8 +57,8 @@ pub fn find_fallback<'a>(
     for apfb in napfb.values_mut() {
         if let Some(any_alpn) = apfb.get("").cloned() {
             for (_, pfb) in apfb.iter_mut().filter(|(a, _)| !a.is_empty()) {
-                for (path, fb) in &any_alpn {
-                    pfb.entry(path).or_insert(fb);
+                for (path, &idx) in &any_alpn {
+                    pfb.entry(path).or_insert(idx);
                 }
             }
         }
@@ -76,13 +69,88 @@ pub fn find_fallback<'a>(
         for (_, apfb) in napfb.iter_mut().filter(|(n, _)| !n.is_empty()) {
             for (alpn, pfb) in default {
                 let target = apfb.entry(alpn).or_default();
-                for (path, fb) in pfb {
-                    target.entry(path).or_insert(fb);
+                for (path, &idx) in pfb {
+                    target.entry(path).or_insert(idx);
                 }
             }
         }
     }
+    napfb
+}
 
+/// Precomputed fallback lookup table matching Xray's merge semantics with zero
+/// per-connection allocations.
+#[derive(Clone, Debug, Default)]
+pub struct FallbackIndex {
+    entries: Vec<Fallback>,
+    map: HashMap<String, HashMap<String, HashMap<String, usize>>>,
+}
+
+impl FallbackIndex {
+    pub fn new(entries: Vec<Fallback>) -> Self {
+        if entries.is_empty() {
+            return Self::default();
+        }
+        let map = build_merged_indices(&entries)
+            .into_iter()
+            .map(|(name, apfb)| {
+                let apfb = apfb
+                    .into_iter()
+                    .map(|(alpn, pfb)| {
+                        let pfb = pfb
+                            .into_iter()
+                            .map(|(path, idx)| (path.to_owned(), idx))
+                            .collect();
+                        (alpn.to_owned(), pfb)
+                    })
+                    .collect();
+                (name.to_owned(), apfb)
+            })
+            .collect();
+        Self { entries, map }
+    }
+
+    pub fn find(&self, tls: &TlsInfo, first: &[u8]) -> Option<&Fallback> {
+        if self.map.is_empty() {
+            return None;
+        }
+        let mut name = tls.name.as_str();
+        if (self.map.len() > 1 || !self.map.contains_key(""))
+            && !name.is_empty()
+            && !self.map.contains_key(name)
+        {
+            name = self
+                .map
+                .keys()
+                .filter(|n| !n.is_empty() && tls.name.contains(n.as_str()))
+                .max_by_key(|n| n.len())
+                .map(String::as_str)
+                .unwrap_or("");
+        }
+        let apfb = self.map.get(name).or_else(|| self.map.get(""))?;
+        let pfb = apfb.get(tls.alpn.as_str()).or_else(|| apfb.get(""))?;
+        let path = if pfb.len() > 1 || !pfb.contains_key("") {
+            request_path(first)
+                .filter(|p| pfb.contains_key(*p))
+                .unwrap_or("")
+        } else {
+            ""
+        };
+        pfb.get(path).map(|&idx| &self.entries[idx])
+    }
+}
+
+/// Picks the fallback as Xray's VLESS and Trojan inbounds do: by `name`
+/// (the longest one the SNI contains), then `alpn`, then the request
+/// `path`, each falling back to the empty entry. Entries without a name or
+/// alpn fill the gaps of the others, as Xray merges its fallback maps.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn find_fallback<'a>(
+    fallbacks: &'a [Fallback],
+    tls: &TlsInfo,
+    first: &[u8],
+) -> Option<&'a Fallback> {
+    let napfb = build_merged_indices(fallbacks);
     let mut name = tls.name.as_str();
     if (napfb.len() > 1 || !napfb.contains_key("")) && !name.is_empty() && !napfb.contains_key(name)
     {
@@ -102,7 +170,7 @@ pub fn find_fallback<'a>(
     } else {
         ""
     };
-    pfb.get(path).copied()
+    pfb.get(path).map(|&idx| &fallbacks[idx])
 }
 
 /// Xray's scan: the path starts within bytes 5..=9 and ends at ' ' or '?' before byte 64.
@@ -436,5 +504,45 @@ mod tests {
     #[test]
     fn empty_fallback_list_never_matches() {
         assert!(find_fallback(&[], &TlsInfo::default(), b"GET / HTTP/1.1\r\n\r\n").is_none());
+        assert!(FallbackIndex::new(vec![])
+            .find(&TlsInfo::default(), b"GET / HTTP/1.1\r\n\r\n")
+            .is_none());
+    }
+
+    #[test]
+    fn precomputed_index_matches_find_fallback() {
+        let entry = |name: &str, alpn: &str, path: &str, port| Fallback {
+            name: name.into(),
+            alpn: alpn.into(),
+            ..fallback(path, port)
+        };
+        let fbs = vec![
+            entry("", "", "", 1),
+            entry("", "h2", "", 2),
+            entry("a.example", "", "", 3),
+            entry("example", "", "/ws", 4),
+        ];
+        let index = FallbackIndex::new(fbs.clone());
+        let cases = [
+            (TlsInfo::default(), &b"GET / HTTP/1.1\r\n\r\n"[..]),
+            (TlsInfo::new("", b"h2"), b"GET / HTTP/1.1\r\n\r\n"),
+            (TlsInfo::new("A.Example", b""), b"GET / HTTP/1.1\r\n\r\n"),
+            (
+                TlsInfo::new("x.a.example.com", b"h2"),
+                b"GET / HTTP/1.1\r\n\r\n",
+            ),
+            (TlsInfo::new("b.example", b""), b"GET /ws HTTP/1.1\r\n\r\n"),
+            (TlsInfo::new("b.example", b""), b"GET / HTTP/1.1\r\n\r\n"),
+            (
+                TlsInfo::new("other.net", b"http/1.1"),
+                b"GET / HTTP/1.1\r\n\r\n",
+            ),
+        ];
+        for (tls, first) in cases {
+            assert_eq!(
+                index.find(&tls, first).map(|f| &f.dest),
+                find_fallback(&fbs, &tls, first).map(|f| &f.dest)
+            );
+        }
     }
 }

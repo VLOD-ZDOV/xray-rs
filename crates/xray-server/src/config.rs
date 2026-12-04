@@ -618,8 +618,172 @@ fn check_version(root: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Strips `//`, `#` and `/* */` comments outside strings as Xray-core's
+/// `infra/conf/json/reader.go` does, preserving newlines for error locations.
+fn strip_json_comments(raw: &str) -> std::borrow::Cow<'_, str> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Content,
+        Escape,
+        DoubleQuote,
+        DoubleQuoteEscape,
+        SingleQuote,
+        SingleQuoteEscape,
+        Comment,
+        Slash,
+        MultilineComment,
+        MultilineCommentStar,
+    }
+
+    struct Output<'a> {
+        raw: &'a [u8],
+        written: usize,
+        owned: Option<Vec<u8>>,
+    }
+
+    impl Output<'_> {
+        fn push(&mut self, byte: u8) {
+            match &mut self.owned {
+                Some(owned) => owned.push(byte),
+                None => self.written += 1,
+            }
+        }
+
+        fn diverge(&mut self) {
+            if self.owned.is_none() {
+                let mut owned = Vec::with_capacity(self.raw.len());
+                owned.extend_from_slice(&self.raw[..self.written]);
+                self.owned = Some(owned);
+            }
+        }
+    }
+
+    let mut output = Output {
+        raw: raw.as_bytes(),
+        written: 0,
+        owned: None,
+    };
+    let mut state = State::Content;
+    for &byte in raw.as_bytes() {
+        state = match state {
+            State::Content => match byte {
+                b'"' => {
+                    output.push(byte);
+                    State::DoubleQuote
+                }
+                b'\'' => {
+                    output.push(byte);
+                    State::SingleQuote
+                }
+                b'\\' => State::Escape,
+                b'#' => {
+                    output.diverge();
+                    State::Comment
+                }
+                b'/' => State::Slash,
+                _ => {
+                    output.push(byte);
+                    State::Content
+                }
+            },
+            State::Escape => {
+                output.push(b'\\');
+                output.push(byte);
+                State::Content
+            }
+            State::DoubleQuote => match byte {
+                b'"' => {
+                    output.push(byte);
+                    State::Content
+                }
+                b'\\' => State::DoubleQuoteEscape,
+                _ => {
+                    output.push(byte);
+                    State::DoubleQuote
+                }
+            },
+            State::DoubleQuoteEscape => {
+                output.push(b'\\');
+                output.push(byte);
+                State::DoubleQuote
+            }
+            State::SingleQuote => match byte {
+                b'\'' => {
+                    output.push(byte);
+                    State::Content
+                }
+                b'\\' => State::SingleQuoteEscape,
+                _ => {
+                    output.push(byte);
+                    State::SingleQuote
+                }
+            },
+            State::SingleQuoteEscape => {
+                output.push(b'\\');
+                output.push(byte);
+                State::SingleQuote
+            }
+            State::Comment => {
+                if byte == b'\n' {
+                    output.push(byte);
+                    State::Content
+                } else {
+                    State::Comment
+                }
+            }
+            State::Slash => match byte {
+                b'/' => {
+                    output.diverge();
+                    State::Comment
+                }
+                b'*' => {
+                    output.diverge();
+                    State::MultilineComment
+                }
+                _ => {
+                    output.push(b'/');
+                    output.push(byte);
+                    State::Content
+                }
+            },
+            State::MultilineComment => match byte {
+                b'*' => State::MultilineCommentStar,
+                b'\n' => {
+                    output.push(byte);
+                    State::MultilineComment
+                }
+                _ => State::MultilineComment,
+            },
+            State::MultilineCommentStar => match byte {
+                b'/' => State::Content,
+                b'*' => State::MultilineCommentStar,
+                b'\n' => {
+                    output.push(byte);
+                    State::MultilineComment
+                }
+                _ => State::MultilineComment,
+            },
+        };
+    }
+    if matches!(
+        state,
+        State::Escape | State::DoubleQuoteEscape | State::SingleQuoteEscape | State::Slash
+    ) {
+        output.diverge();
+    }
+    match output.owned {
+        None => std::borrow::Cow::Borrowed(raw),
+        Some(owned) => std::borrow::Cow::Owned(
+            String::from_utf8(owned)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        ),
+    }
+}
+
 pub fn parse(raw: &str) -> Result<Config, String> {
-    let mut root: Value = serde_json::from_str(raw).map_err(|e| format!("invalid JSON: {e}"))?;
+    let stripped = strip_json_comments(raw);
+    let mut root: Value =
+        serde_json::from_str(&stripped).map_err(|e| format!("invalid JSON: {e}"))?;
     normalize_sections(&mut root);
     let mut env_map = HashMap::new();
     if let Some(env_obj) = root.get("env").and_then(Value::as_object) {
@@ -783,7 +947,27 @@ pub fn parse(raw: &str) -> Result<Config, String> {
                 Some(Value::Bool(enabled)) => *enabled,
                 Some(_) => return Err("dns.useSystemHosts must be a boolean".into()),
             };
-            let section = xray_dns_section(section);
+            let mut section = xray_dns_section(section);
+            let mut fakedns_indices = Vec::new();
+            if let Some(Value::Array(servers)) = section.get_mut("servers") {
+                for (idx, server) in servers.iter_mut().enumerate() {
+                    match server {
+                        Value::String(addr) if addr.eq_ignore_ascii_case("fakedns") => {
+                            *addr = "127.0.0.1".to_owned();
+                            fakedns_indices.push(idx);
+                        }
+                        Value::Object(obj) => {
+                            if let Some(Value::String(addr)) = obj.get_mut("address") {
+                                if addr.eq_ignore_ascii_case("fakedns") {
+                                    *addr = "127.0.0.1".to_owned();
+                                    fakedns_indices.push(idx);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let only_dns = serde_json::json!({ "dns": section }).to_string();
             let parsed = xray_config::parse_xray_json_with_geodata_dirs(&only_dns, &asset_dirs())
                 .map_err(|e| {
@@ -792,6 +976,26 @@ pub fn parse(raw: &str) -> Result<Config, String> {
                 format!("dns: {}", messages.join("; "))
             })?;
             let mut dns = parsed.config.dns;
+            for idx in fakedns_indices {
+                if let Some(slot) = dns.servers.get_mut(idx) {
+                    let endpoint = xray_config::DnsServerEndpoint::Domain {
+                        domain: "fakedns".to_owned(),
+                        port: 53,
+                    };
+                    match slot {
+                        xray_config::DnsServerConfig::Ip(_)
+                        | xray_config::DnsServerConfig::Domain { .. } => {
+                            *slot = xray_config::DnsServerConfig::Domain {
+                                domain: "fakedns".to_owned(),
+                                port: 53,
+                            };
+                        }
+                        xray_config::DnsServerConfig::Policy(policy) => {
+                            policy.endpoint = endpoint;
+                        }
+                    }
+                }
+            }
             if use_system_hosts {
                 merge_system_hosts(&mut dns)
                     .map_err(|e| format!("failed to read system hosts: {e}"))?;
@@ -2911,12 +3115,7 @@ fn parse_sniffing(item: &Value, tag: &str) -> Result<crate::vless::Sniffing, Str
         match name.to_ascii_lowercase().as_str() {
             "http" => sniffing.http = true,
             "tls" | "https" | "ssl" => sniffing.tls = true,
-            "quic" => {
-                crate::log::warn!(
-                    "inbound {tag:?}: sniffing quic is accepted but not implemented yet, ignored"
-                );
-                sniffing.quic = true;
-            }
+            "quic" => sniffing.quic = true,
             "fakedns" => sniffing.fakedns = true,
             "fakedns+others" => {
                 sniffing.fakedns = true;
@@ -2951,19 +3150,9 @@ fn parse_sniffing(item: &Value, tag: &str) -> Result<crate::vless::Sniffing, Str
                 );
                 continue;
             }
-            if let Some(pattern) = rule.strip_prefix("regexp:") {
-                regex::Regex::new(pattern).map_err(|e| {
-                    format!("inbound {tag:?}: invalid sniffing.domainsExcluded regexp: {e}")
-                })?;
-            }
-            if let Some(substr) = rule.strip_prefix("dotless:") {
-                if substr.contains('.') {
-                    return Err(format!(
-                        "inbound {tag:?}: substr in dotless rule should not contain a dot"
-                    ));
-                }
-            }
-            excluded.push(rule.to_owned());
+            let compiled = crate::vless::ExcludedDomainRule::parse(rule)
+                .map_err(|e| format!("inbound {tag:?}: {e}"))?;
+            excluded.push(compiled);
         }
         sniffing.domains_excluded = std::sync::Arc::new(excluded);
     }
@@ -5129,5 +5318,58 @@ mod tests {
         )
         .unwrap();
         assert!(parse_kcp(&bad).is_err());
+    }
+
+    #[test]
+    fn strip_json_comments_matches_xray_and_borrows_strict_json() {
+        let strict = r#"{"inbounds": [], "url": "https://example.com/a/*b*/"}"#;
+        assert!(matches!(
+            strip_json_comments(strict),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        let with_comments = r#"{
+            // line comment
+            # hash comment
+            "inbounds": [], /* inline
+            multiline */
+            "outbounds": [{"protocol": "freedom", "tag": "dir//ect\"/*keep*/#1"}]
+        }"#;
+        let cfg = parse(with_comments).unwrap();
+        assert!(cfg.inbounds.is_empty());
+        let outbounds = cfg.router.outbounds.read().unwrap();
+        assert_eq!(outbounds.len(), 1);
+        assert!(outbounds.contains_key(r#"dir//ect"/*keep*/#1"#));
+    }
+
+    #[test]
+    fn parses_scoped_fakedns_dns_server() {
+        let cfg = parse(
+            r#"{
+                "fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 65535}],
+                "dns": {
+                    "servers": [
+                        {"address": "fakedns", "domains": ["domain:mytest.localhost"]},
+                        {"address": "127.0.0.1", "port": 5353}
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let dns = cfg.dns.unwrap();
+        assert_eq!(dns.servers.len(), 2);
+        match &dns.servers[0] {
+            xray_config::DnsServerConfig::Policy(p) => {
+                assert_eq!(
+                    p.endpoint,
+                    xray_config::DnsServerEndpoint::Domain {
+                        domain: "fakedns".to_owned(),
+                        port: 53
+                    }
+                );
+                assert!(!p.domains.is_empty());
+            }
+            other => panic!("expected fakedns policy server, got {other:?}"),
+        }
     }
 }

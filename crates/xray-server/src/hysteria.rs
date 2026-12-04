@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -756,8 +756,25 @@ async fn handle_tcp_streams(
     }
 }
 
-type SessionEntry = (mpsc::Sender<Vec<u8>>, Instant, u64);
+type SessionEntry = (mpsc::Sender<Vec<u8>>, Arc<AtomicU64>, u64);
 type UdpSessions = Arc<Mutex<HashMap<u32, SessionEntry>>>;
+
+fn insert_udp_session(
+    sessions: &mut HashMap<u32, SessionEntry>,
+    session_id: u32,
+    entry: SessionEntry,
+) {
+    if !sessions.contains_key(&session_id) && sessions.len() >= MAX_UDP_SESSIONS {
+        if let Some(victim) = sessions
+            .iter()
+            .min_by_key(|(_, (_, last_active, _))| last_active.load(Ordering::Relaxed))
+            .map(|(id, _)| *id)
+        {
+            sessions.remove(&victim);
+        }
+    }
+    sessions.insert(session_id, entry);
+}
 
 async fn handle_udp_datagrams(
     connection: quinn::Connection,
@@ -766,6 +783,8 @@ async fn handle_udp_datagrams(
     udp_idle_timeout: Duration,
 ) {
     let peer = connection.remote_address();
+    let conn_start = Instant::now();
+    let timeout_ms = udp_idle_timeout.as_millis() as u64;
     let sessions: UdpSessions = Arc::new(Mutex::new(HashMap::new()));
     let mut next_generation = 0u64;
     let reassemblers: Arc<Mutex<HashMap<u32, Reassembler>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -777,8 +796,11 @@ async fn handle_udp_datagrams(
         loop {
             interval.tick().await;
             let now = Instant::now();
+            let now_ms = conn_start.elapsed().as_millis() as u64;
             let mut s = sessions_sweep.lock().unwrap_or_else(|e| e.into_inner());
-            s.retain(|_, (_, last_active, _)| now.duration_since(*last_active) < udp_idle_timeout);
+            s.retain(|_, (_, last_active, _)| {
+                now_ms.saturating_sub(last_active.load(Ordering::Relaxed)) < timeout_ms
+            });
             drop(s);
             let mut r = reassemblers_sweep.lock().unwrap_or_else(|e| e.into_inner());
             r.retain(|_, reassembler| {
@@ -814,9 +836,9 @@ async fn handle_udp_datagrams(
 
         let session_id = message.session_id;
         let session_tx = {
-            let mut s_map = sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((tx, last_active, _)) = s_map.get_mut(&session_id) {
-                *last_active = Instant::now();
+            let s_map = sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((tx, last_active, _)) = s_map.get(&session_id) {
+                last_active.store(conn_start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 Some(tx.clone())
             } else {
                 None
@@ -826,9 +848,6 @@ async fn handle_udp_datagrams(
         if let Some(tx) = session_tx {
             let _ = tx.try_send(payload);
         } else {
-            if sessions.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_UDP_SESSIONS {
-                continue;
-            }
             let (host, port) = match parse_host_port(&address_str) {
                 Some(hp) => hp,
                 None => continue,
@@ -857,12 +876,17 @@ async fn handle_udp_datagrams(
             let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
             next_generation += 1;
             let generation = next_generation;
+            let last_active = Arc::new(AtomicU64::new(conn_start.elapsed().as_millis() as u64));
             // The task sends the first packet so a slow target cannot stall this loop.
             let _ = tx.try_send(payload);
-            sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(session_id, (tx, Instant::now(), generation));
+            {
+                let mut s_map = sessions.lock().unwrap_or_else(|e| e.into_inner());
+                insert_udp_session(
+                    &mut s_map,
+                    session_id,
+                    (tx, last_active.clone(), generation),
+                );
+            }
 
             let conn = connection.clone();
             let sessions_for_task = sessions.clone();
@@ -883,6 +907,7 @@ async fn handle_udp_datagrams(
 
                 let link_down = link;
                 let traffic_down = traffic;
+                let last_active_down = last_active;
                 let down = async move {
                     let mut buf = vec![0u8; 65535];
                     let mut packet_id: u16 = 1;
@@ -891,6 +916,8 @@ async fn handle_udp_datagrams(
                             Ok(n) if n > 0 => n,
                             _ => break,
                         };
+                        last_active_down
+                            .store(conn_start.elapsed().as_millis() as u64, Ordering::Relaxed);
                         traffic_down.down(n);
                         let max_dgram = conn.max_datagram_size().unwrap_or(1200);
                         let msg = UdpMessage {
@@ -941,4 +968,33 @@ async fn handle_udp_datagrams(
 
     sweep_task.abort();
     sessions.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_session_insert_evicts_least_recently_active() {
+        let mut sessions = HashMap::new();
+        for id in 0..MAX_UDP_SESSIONS as u32 {
+            let (tx, _rx) = mpsc::channel(1);
+            let last_active = Arc::new(AtomicU64::new(u64::from(id) + 10));
+            insert_udp_session(&mut sessions, id, (tx, last_active, u64::from(id)));
+        }
+        // Session 0 was touched at t=10; simulate newer activity on it so session 1 (t=11) is LRU.
+        sessions.get(&0).unwrap().1.store(99_999, Ordering::Relaxed);
+
+        let (tx, _rx) = mpsc::channel(1);
+        insert_udp_session(
+            &mut sessions,
+            MAX_UDP_SESSIONS as u32,
+            (tx, Arc::new(AtomicU64::new(100_000)), 9_999),
+        );
+
+        assert_eq!(sessions.len(), MAX_UDP_SESSIONS);
+        assert!(sessions.contains_key(&0));
+        assert!(!sessions.contains_key(&1));
+        assert!(sessions.contains_key(&(MAX_UDP_SESSIONS as u32)));
+    }
 }

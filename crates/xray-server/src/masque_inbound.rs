@@ -320,21 +320,30 @@ struct Lease(Arc<std::sync::Mutex<IpPool>>, Ipv4Addr);
 
 impl Lease {
     fn take(pool: &Arc<std::sync::Mutex<IpPool>>) -> Option<Self> {
-        let ip = pool.lock().unwrap().allocate()?;
+        let ip = pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allocate()?;
         Some(Self(pool.clone(), ip))
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut pool = self.0.lock().unwrap();
+        let mut pool = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let addr = u32::from(self.1);
         match pool.stack.clone() {
             // The address returns only after the stack has dropped its flows.
             Some(stack) => {
                 let back = self.0.clone();
                 stack.forget(IpAddr::V4(self.1), move || {
-                    back.lock().unwrap().used.remove(&addr);
+                    back.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .used
+                        .remove(&addr);
                 });
             }
             None => {
@@ -376,7 +385,9 @@ pub async fn start(
 
     let server = Server::start_raw(stack_addrs, config.mtu, to_tunnel_tx, from_tunnel_rx);
     let server = Arc::new(server);
-    pool.lock().unwrap().stack = Some(server.clone());
+    pool.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stack = Some(server.clone());
     let server_run = server.clone();
     let s_ctx = ctx.clone();
     let s_router = router.clone();

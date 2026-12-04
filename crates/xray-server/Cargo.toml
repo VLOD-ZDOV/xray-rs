@@ -13,6 +13,7 @@ name = "xray-server"
 path = "src/main.rs"
 
 [dependencies]
+aes.workspace = true
 async-trait = { workspace = true }
 blake3.workspace = true
 bytes.workspace = true

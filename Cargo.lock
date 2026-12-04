@@ -3380,6 +3380,7 @@ dependencies = [
 name = "xray-server"
 version = "26.11.9"
 dependencies = [
+ "aes",
  "aes-gcm",
  "async-trait",
  "aws-lc-rs",

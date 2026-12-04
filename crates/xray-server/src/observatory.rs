@@ -310,20 +310,29 @@ impl Observatory {
     }
 
     pub fn get_observation(&self) -> Vec<OutboundStatus> {
-        let map = self.status.read().unwrap();
+        let map = self
+            .status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut list: Vec<OutboundStatus> = map.values().cloned().collect();
         list.sort_by(|a, b| a.outbound_tag.cmp(&b.outbound_tag));
         list
     }
 
     pub fn get_status_for(&self, tag: &str) -> Option<OutboundStatus> {
-        let map = self.status.read().unwrap();
+        let map = self
+            .status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.get(tag).cloned()
     }
 
     pub fn update_status_for_probe(&self, tag: &str, result: Result<Duration, String>) {
         let now_sec = current_unix_time();
-        let mut map = self.status.write().unwrap();
+        let mut map = self
+            .status
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(tag.to_owned()).or_insert_with(|| OutboundStatus {
             alive: false,
             delay: 99999999,
@@ -354,7 +363,10 @@ impl Observatory {
     pub fn update_status_for_burst(&self, tag: &str, result: Result<Duration, String>) {
         let now_sec = current_unix_time();
         let stats = {
-            let mut results = self.burst_results.write().unwrap();
+            let mut results = self
+                .burst_results
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let sampling_count = self
                 .burst_config
                 .as_ref()
@@ -375,7 +387,10 @@ impl Observatory {
             r.get_statistics()
         };
 
-        let mut map = self.status.write().unwrap();
+        let mut map = self
+            .status
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(tag.to_owned()).or_insert_with(|| OutboundStatus {
             alive: false,
             delay: 99999999,
@@ -424,7 +439,10 @@ impl Observatory {
 
         loop {
             let outbounds: Vec<String> = {
-                let map = router.outbounds.read().unwrap();
+                let map = router
+                    .outbounds
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.keys()
                     .filter(|tag| config.subject_selector.iter().any(|p| tag.starts_with(p)))
                     .cloned()
@@ -432,7 +450,10 @@ impl Observatory {
             };
 
             {
-                let mut map = self.status.write().unwrap();
+                let mut map = self
+                    .status
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // The burst loop owns the tags matching its own selector.
                 map.retain(|tag, _| {
                     outbounds.contains(tag)
@@ -492,7 +513,10 @@ impl Observatory {
 
         // Initial immediate check
         let outbounds: Vec<String> = {
-            let map = router.outbounds.read().unwrap();
+            let map = router
+                .outbounds
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.keys()
                 .filter(|tag| burst.subject_selector.iter().any(|p| tag.starts_with(p)))
                 .cloned()
@@ -518,7 +542,10 @@ impl Observatory {
         loop {
             ticker.tick().await;
             let outbounds: Vec<String> = {
-                let map = router.outbounds.read().unwrap();
+                let map = router
+                    .outbounds
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.keys()
                     .filter(|tag| burst.subject_selector.iter().any(|p| tag.starts_with(p)))
                     .cloned()
@@ -529,9 +556,15 @@ impl Observatory {
             }
 
             {
-                let mut res = self.burst_results.write().unwrap();
+                let mut res = self
+                    .burst_results
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 res.retain(|tag, _| outbounds.contains(tag));
-                let mut map = self.status.write().unwrap();
+                let mut map = self
+                    .status
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.retain(|tag, _| {
                     outbounds.contains(tag)
                         || !burst.subject_selector.iter().any(|p| tag.starts_with(p))

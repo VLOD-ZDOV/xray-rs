@@ -665,10 +665,13 @@ impl VlessOutbound {
         let new_dialer = self
             .dialer
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .with_resolved_tcp_connector(connector);
-        *self.dialer.write().unwrap() = new_dialer;
+        *self
+            .dialer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_dialer;
     }
 
     pub fn is_xudp(&self) -> bool {
@@ -799,7 +802,11 @@ impl VlessOutbound {
                 })
             });
 
-        let dialer = self.dialer.read().unwrap().clone();
+        let dialer = self
+            .dialer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let carrier = timeout(CONNECT_TIMEOUT, async {
             if let (Some(down), TransportLayer::Xhttp(up)) = (&self.download, &self.transport) {
                 let down_candidates = resolve_all(&down.server.0, down.server.1).await?;

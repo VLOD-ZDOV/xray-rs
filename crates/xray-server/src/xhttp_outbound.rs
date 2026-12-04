@@ -29,6 +29,30 @@ pub struct XhttpDownloadTarget {
     pub transport: XhttpTransport,
 }
 
+fn normalize_reality_for_synth(v: &mut Value) {
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+    let missing_pk = obj
+        .get("publicKey")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty);
+    if missing_pk {
+        if let Some(pw) = obj
+            .get("password")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        {
+            obj.insert("publicKey".to_owned(), Value::String(pw));
+        }
+    }
+    obj.remove("password");
+    if obj.get("shortId").is_none_or(Value::is_null) && !obj.contains_key("shortIds") {
+        obj.insert("shortId".to_owned(), Value::String(String::new()));
+    }
+}
+
 /// `authority` is the fallback host: the TLS or REALITY server name, else the server address.
 pub fn transport(
     stream: &Value,
@@ -58,6 +82,9 @@ pub fn transport(
         if let Some(tls) = ds.get_mut("tlsSettings").and_then(Value::as_object_mut) {
             tls.remove("certificates");
         }
+        if let Some(reality) = ds.get_mut("realitySettings") {
+            normalize_reality_for_synth(reality);
+        }
     }
 
     let mut synth_stream = json!({
@@ -79,8 +106,9 @@ pub fn transport(
     if let Some(alpn) = stream.pointer("/tlsSettings/alpn") {
         synth_stream["tlsSettings"] = json!({ "alpn": alpn });
     }
-    if let Some(reality) = stream.get("realitySettings") {
-        synth_stream["realitySettings"] = reality.clone();
+    if let Some(mut reality) = stream.get("realitySettings").cloned() {
+        normalize_reality_for_synth(&mut reality);
+        synth_stream["realitySettings"] = reality;
     }
     if let Some(fm) = stream.get("finalmask") {
         synth_stream["finalmask"] = fm.clone();
@@ -704,5 +732,24 @@ mod tests {
         });
         let err = transport(&stream, "127.0.0.1").unwrap_err();
         assert!(err.contains("stream-one"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_xhttp_outbound_accepts_reality_password_alias() {
+        let stream = json!({
+            "network": "xhttp",
+            "security": "reality",
+            "realitySettings": {
+                "serverName": "test.local",
+                "password": "0CuQjEpXIQoKHUy0qd0jpwyV32-jsdlkhzR32A7Mzy0",
+                "fingerprint": "chrome"
+            },
+            "xhttpSettings": {
+                "path": "/x0",
+                "mode": "auto"
+            }
+        });
+        let (layer, _) = transport(&stream, "127.0.0.1").unwrap();
+        assert!(matches!(layer, TransportLayer::Xhttp(_)));
     }
 }

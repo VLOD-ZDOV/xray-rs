@@ -207,6 +207,83 @@ impl<'a> Cursor<'a> {
 }
 
 /// Inbound `sniffing`: which first-packet sniffers may name the destination.
+#[derive(Clone, Debug)]
+pub struct CompiledDomainRegex {
+    pattern: String,
+    regex: regex::Regex,
+}
+
+impl PartialEq for CompiledDomainRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern
+    }
+}
+
+impl Eq for CompiledDomainRegex {}
+
+/// Precompiled `sniffing.domainsExcluded` rule matching Xray's `geodata.Domain_Substr` default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExcludedDomainRule {
+    Full(String),
+    Domain(String),
+    Keyword(String),
+    Substr(String),
+    Dotless(String),
+    Regexp(CompiledDomainRegex),
+}
+
+impl ExcludedDomainRule {
+    pub fn parse(rule: &str) -> Result<Self, String> {
+        if let Some(value) = rule.strip_prefix("full:") {
+            return Ok(Self::Full(value.to_ascii_lowercase()));
+        }
+        if let Some(value) = rule.strip_prefix("domain:") {
+            return Ok(Self::Domain(value.to_ascii_lowercase()));
+        }
+        if let Some(value) = rule.strip_prefix("keyword:") {
+            return Ok(Self::Keyword(value.to_ascii_lowercase()));
+        }
+        if let Some(pattern) = rule.strip_prefix("regexp:") {
+            let regex = regex::Regex::new(pattern)
+                .map_err(|e| format!("invalid sniffing.domainsExcluded regexp: {e}"))?;
+            return Ok(Self::Regexp(CompiledDomainRegex {
+                pattern: pattern.to_owned(),
+                regex,
+            }));
+        }
+        if let Some(substr) = rule.strip_prefix("dotless:") {
+            if substr.contains('.') {
+                return Err("substr in dotless rule should not contain a dot".to_owned());
+            }
+            return Ok(Self::Dotless(substr.to_owned()));
+        }
+        Ok(Self::Substr(rule.to_ascii_lowercase()))
+    }
+
+    fn matches(&self, domain: &str, domain_lower: &mut Option<String>) -> bool {
+        fn lower_cached<'a>(domain: &str, cache: &'a mut Option<String>) -> &'a str {
+            cache.get_or_insert_with(|| domain.to_ascii_lowercase())
+        }
+        match self {
+            Self::Full(value) => domain.eq_ignore_ascii_case(value),
+            Self::Domain(value) => {
+                let d = lower_cached(domain, domain_lower);
+                d == value
+                    || (d.len() > value.len()
+                        && d.ends_with(value.as_str())
+                        && d.as_bytes()[d.len() - value.len() - 1] == b'.')
+            }
+            Self::Keyword(value) | Self::Substr(value) => {
+                lower_cached(domain, domain_lower).contains(value.as_str())
+            }
+            Self::Dotless(substr) => {
+                !domain.contains('.') && (substr.is_empty() || domain.contains(substr.as_str()))
+            }
+            Self::Regexp(compiled) => compiled.regex.is_match(domain),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sniffing {
     pub http: bool,
@@ -216,41 +293,8 @@ pub struct Sniffing {
     pub fakedns_other: bool,
     pub route_only: bool,
     pub metadata_only: bool,
-    pub domains_excluded: std::sync::Arc<Vec<String>>,
+    pub domains_excluded: std::sync::Arc<Vec<ExcludedDomainRule>>,
     pub ips_excluded: std::sync::Arc<Vec<(std::net::IpAddr, u8, bool)>>,
-}
-
-/// Xray parses `domainsExcluded` with `geodata.Domain_Substr` as the default:
-/// plain text is a substring rule; the usual prefixes select the other modes.
-fn domain_rule_matches(rule: &str, domain: &str) -> bool {
-    let domain_lower = domain.to_ascii_lowercase();
-    if let Some(value) = rule.strip_prefix("full:") {
-        return domain.eq_ignore_ascii_case(value);
-    }
-    if let Some(value) = rule.strip_prefix("domain:") {
-        let value = value.to_ascii_lowercase();
-        return domain_lower == value
-            || (domain_lower.len() > value.len()
-                && domain_lower.ends_with(&value)
-                && domain_lower.as_bytes()[domain_lower.len() - value.len() - 1] == b'.');
-    }
-    if let Some(value) = rule.strip_prefix("keyword:") {
-        return domain_lower.contains(&value.to_ascii_lowercase());
-    }
-    if let Some(pattern) = rule.strip_prefix("regexp:") {
-        return regex::Regex::new(pattern).is_ok_and(|regex| regex.is_match(domain));
-    }
-    if let Some(substr) = rule.strip_prefix("dotless:") {
-        let pattern = if substr.is_empty() {
-            "^[^.]*$".to_owned()
-        } else if !substr.contains('.') {
-            format!("^[^.]*{}[^.]*$", regex::escape(substr))
-        } else {
-            return false;
-        };
-        return regex::Regex::new(&pattern).is_ok_and(|regex| regex.is_match(domain));
-    }
-    domain_lower.contains(&rule.to_ascii_lowercase())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,9 +311,13 @@ impl Sniffing {
     }
 
     pub fn is_excluded(&self, domain: &str) -> bool {
+        if self.domains_excluded.is_empty() {
+            return false;
+        }
+        let mut domain_lower = None;
         self.domains_excluded
             .iter()
-            .any(|rule| domain_rule_matches(rule, domain))
+            .any(|rule| rule.matches(domain, &mut domain_lower))
     }
 
     pub fn is_ip_excluded(&self, ip: std::net::IpAddr) -> bool {
@@ -324,7 +372,8 @@ impl Sniffing {
             if self.fakedns_other && crate::fakedns::is_ip_in_pool(ip) {
                 if !self.metadata_only {
                     let sniffed = routing::sniff_tls_sni(payload)
-                        .or_else(|| routing::sniff_http_host(payload));
+                        .or_else(|| routing::sniff_http_host(payload))
+                        .or_else(|| crate::quic_sniff::sniff_quic_initial_sni(payload));
                     if let Some(domain) = sniffed {
                         if !self.is_excluded(&domain) {
                             return Some(SniffOutput {
@@ -344,12 +393,20 @@ impl Sniffing {
         }
 
         let tls = self.tls.then(|| routing::sniff_tls_sni(payload)).flatten();
-        let sniffed = tls.map(|d| (d, "tls")).or_else(|| {
-            self.http
-                .then(|| routing::sniff_http_host(payload))
-                .flatten()
-                .map(|d| (d, "http"))
-        });
+        let sniffed = tls
+            .map(|d| (d, "tls"))
+            .or_else(|| {
+                self.http
+                    .then(|| routing::sniff_http_host(payload))
+                    .flatten()
+                    .map(|d| (d, "http"))
+            })
+            .or_else(|| {
+                self.quic
+                    .then(|| crate::quic_sniff::sniff_quic_initial_sni(payload))
+                    .flatten()
+                    .map(|d| (d, "quic"))
+            });
 
         let (domain, protocol) = sniffed?;
         if self.is_excluded(&domain) {
@@ -372,11 +429,17 @@ impl Sniffing {
             return None;
         }
         let tls = self.tls.then(|| routing::sniff_tls_sni(payload)).flatten();
-        let domain = tls.or_else(|| {
-            self.http
-                .then(|| routing::sniff_http_host(payload))
-                .flatten()
-        });
+        let domain = tls
+            .or_else(|| {
+                self.http
+                    .then(|| routing::sniff_http_host(payload))
+                    .flatten()
+            })
+            .or_else(|| {
+                self.quic
+                    .then(|| crate::quic_sniff::sniff_quic_initial_sni(payload))
+                    .flatten()
+            });
         domain.filter(|d| !self.is_excluded(d))
     }
 
@@ -460,6 +523,7 @@ pub struct Context {
     pub router: Arc<Router>,
     pub sniffing: Sniffing,
     pub fallbacks: Vec<crate::config::Fallback>,
+    pub fallback_index: crate::fallback::FallbackIndex,
     pub vmess_filter: Arc<std::sync::Mutex<xray_proxy::vmess::server::AuthIdFilter>>,
     pub ss2022_salt_pool: Arc<std::sync::Mutex<xray_proxy::shadowsocks2022::SaltPool>>,
     pub vless_encryption: Option<Arc<xray_vless_encryption::Server>>,
@@ -701,7 +765,7 @@ where
     let (mut request, header_len, user) = match handshake_res {
         Ok(Ok(parsed)) => parsed,
         Ok(Err(_)) => {
-            if let Some(fb) = crate::fallback::find_fallback(&ctx.fallbacks, tls, &buf) {
+            if let Some(fb) = ctx.fallback_index.find(tls, &buf) {
                 let (r, w) = tokio::io::split(stream);
                 return crate::fallback::serve(r, w, fb, buf, peer, ctx.port).await;
             }
@@ -1812,8 +1876,8 @@ mod tests {
             route_only: false,
             metadata_only: false,
             domains_excluded: std::sync::Arc::new(vec![
-                "example.com".to_owned(),
-                "test.org".to_owned(),
+                ExcludedDomainRule::parse("example.com").unwrap(),
+                ExcludedDomainRule::parse("test.org").unwrap(),
             ]),
             ..Default::default()
         };
@@ -1840,11 +1904,12 @@ mod tests {
     fn sniffing_domain_and_ip_rules_follow_xray() {
         let sniffing = Sniffing {
             domains_excluded: std::sync::Arc::new(vec![
-                "domain:example.com".to_owned(),
-                "full:only.example".to_owned(),
-                "keyword:tracker".to_owned(),
-                "regexp:^ads[0-9]+\\.example$".to_owned(),
-                "plain-substring".to_owned(),
+                ExcludedDomainRule::parse("domain:example.com").unwrap(),
+                ExcludedDomainRule::parse("full:only.example").unwrap(),
+                ExcludedDomainRule::parse("keyword:tracker").unwrap(),
+                ExcludedDomainRule::parse("regexp:^ads[0-9]+\\.example$").unwrap(),
+                ExcludedDomainRule::parse("dotless:local").unwrap(),
+                ExcludedDomainRule::parse("plain-substring").unwrap(),
             ]),
             ips_excluded: std::sync::Arc::new(vec![
                 ("10.0.0.0".parse().unwrap(), 8, false),
@@ -1859,6 +1924,8 @@ mod tests {
         assert!(!sniffing.is_excluded("sub.only.example"));
         assert!(sniffing.is_excluded("my-tracker.example"));
         assert!(sniffing.is_excluded("ads12.example"));
+        assert!(sniffing.is_excluded("localhost"));
+        assert!(!sniffing.is_excluded("local.host"));
         assert!(sniffing.is_excluded("has-plain-substring-inside.example"));
         assert!(!sniffing.is_excluded("unrelated.example"));
 
@@ -1873,6 +1940,31 @@ mod tests {
         };
         assert!(inverted.is_ip_excluded("198.51.100.1".parse().unwrap()));
         assert!(!inverted.is_ip_excluded("192.0.2.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn sniffing_quic_initial_honors_dest_override_and_exclusions() {
+        let packet = crate::quic_sniff::tests::build_quic_initial_packet(1, "quic.example");
+        let excluded_packet =
+            crate::quic_sniff::tests::build_quic_initial_packet(1, "sub.blocked.example");
+        let sniffing = Sniffing {
+            quic: true,
+            domains_excluded: std::sync::Arc::new(vec![ExcludedDomainRule::parse(
+                "domain:blocked.example",
+            )
+            .unwrap()]),
+            ..Default::default()
+        };
+        let mut host = Host::Ip("192.0.2.1".parse().unwrap());
+        let out = sniffing.sniff(&packet, &host).unwrap();
+        assert_eq!(out.domain, "quic.example");
+        assert_eq!(out.protocol, "quic");
+        sniffing.override_host(&packet, &mut host);
+        assert_eq!(host, Host::Domain("quic.example".into()));
+
+        assert!(sniffing
+            .sniff(&excluded_packet, &Host::Ip("192.0.2.1".parse().unwrap()))
+            .is_none());
     }
 
     #[tokio::test]
@@ -1942,6 +2034,7 @@ mod tests {
             router: Arc::new(Router::build(&serde_json::json!({}), &[]).unwrap()),
             sniffing: Sniffing::default(),
             fallbacks: vec![],
+            fallback_index: Default::default(),
             vmess_filter: Arc::new(std::sync::Mutex::new(
                 xray_proxy::vmess::server::AuthIdFilter::new(120, 65536),
             )),

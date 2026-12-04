@@ -870,7 +870,12 @@ impl Balancer {
         observatory: Option<&crate::observatory::Observatory>,
         source: Option<IpAddr>,
     ) -> Option<(&'a str, &'a Action)> {
-        if let Some(target) = self.override_target.read().unwrap().as_ref() {
+        if let Some(target) = self
+            .override_target
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
             if let Some((tag, action)) = outbounds.get_key_value(target) {
                 return Some((tag.as_str(), action));
             }
@@ -1371,7 +1376,10 @@ impl WebhookNotifier {
         }
         let ttl = std::time::Duration::from_secs(self.deduplication as u64);
         let now = std::time::Instant::now();
-        let mut seen = self.seen.lock().unwrap();
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         seen.retain(|_, time| now.duration_since(*time) < ttl);
         if let Some(last) = seen.get(email) {
             if now.duration_since(*last) < ttl {
@@ -2059,19 +2067,28 @@ impl Router {
     }
 
     pub fn get_or_create_reverse_portal(&self, tag: &str) -> Arc<crate::mux::ReversePortal> {
-        let mut portals = self.reverse_portals.write().unwrap();
+        let mut portals = self
+            .reverse_portals
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(p) = portals.get(tag) {
             return p.clone();
         }
         let portal = Arc::new(crate::mux::ReversePortal::new(tag.to_string()));
         portals.insert(tag.to_string(), portal.clone());
-        let mut outbounds = self.outbounds.write().unwrap();
+        let mut outbounds = self
+            .outbounds
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         outbounds.insert(tag.to_string(), Action::Reverse(portal.clone()));
         portal
     }
 
     pub fn start_reverse_bridges(&self, router: Arc<Router>) {
-        let outbounds = self.outbounds.read().unwrap();
+        let outbounds = self
+            .outbounds
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for action in outbounds.values() {
             if let Action::Vless(vless) = action {
                 vless.clone().start_reverse_bridge(router.clone());

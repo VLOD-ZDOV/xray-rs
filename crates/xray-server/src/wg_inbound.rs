@@ -248,20 +248,16 @@ async fn handle_tcp(
     };
     let decision = router.route(&query).await;
     // Xray's dispatcher logs a routed session as accepted, blackhole or not.
-    let accepted = true;
     log::access(
         tcp.src,
         "tcp",
-        accepted,
+        true,
         format!("tcp:{}:{}", tcp.dst.ip(), tcp.dst.port()),
         &ctx.tag,
         &decision.tag,
         decision.detour.separator(),
         user,
     );
-    if !accepted {
-        return;
-    }
     let host = Host::Ip(tcp.dst.ip());
     let target_stream = match outbound::connect(&router, &decision, &host, tcp.dst.port()).await {
         Ok(s) => s,
@@ -320,20 +316,16 @@ async fn handle_udp(
     };
     let decision = router.route(&query).await;
     // Xray's dispatcher logs a routed session as accepted, blackhole or not.
-    let accepted = true;
     log::access(
         udp.src,
         "udp",
-        accepted,
+        true,
         format!("udp:{}:{}", udp.dst.ip(), udp.dst.port()),
         &ctx.tag,
         &decision.tag,
         decision.detour.separator(),
         user,
     );
-    if !accepted {
-        return;
-    }
     let cone = match ConeUdp::open(router.clone(), &decision).await {
         Ok(c) => Arc::new(c),
         Err(e) => {

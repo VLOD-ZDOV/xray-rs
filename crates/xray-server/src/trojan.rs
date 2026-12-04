@@ -204,7 +204,7 @@ where
         // Read failures and EOF never reach the fallback, like in Xray.
         Ok(Err(e)) if e.kind() != io::ErrorKind::InvalidData => return Err(e),
         Ok(Err(_)) => {
-            if let Some(fb) = crate::fallback::find_fallback(&ctx.fallbacks, tls, &buf) {
+            if let Some(fb) = ctx.fallback_index.find(tls, &buf) {
                 return crate::fallback::serve(uplink, downlink, fb, buf, peer, ctx.port).await;
             }
             return Err(io::Error::new(

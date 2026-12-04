@@ -489,7 +489,9 @@ pub fn detect_post_handshake_records_lens(settings: Arc<RealityInboundSettings>)
                 let dest_str = settings.dest.to_string();
                 let key = format!("{dest_str} {sni} {alpn}");
                 {
-                    let mut map = GLOBAL_POST_HANDSHAKE_RECORDS_LENS.write().unwrap();
+                    let mut map = GLOBAL_POST_HANDSHAKE_RECORDS_LENS
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if map.contains_key(&key) {
                         continue;
                     }
@@ -502,7 +504,9 @@ pub fn detect_post_handshake_records_lens(settings: Arc<RealityInboundSettings>)
                 tokio::spawn(async move {
                     let lens =
                         probe_dest_post_handshake_lens(&settings_clone.dest, &sni, alpn).await;
-                    let mut map = GLOBAL_POST_HANDSHAKE_RECORDS_LENS.write().unwrap();
+                    let mut map = GLOBAL_POST_HANDSHAKE_RECORDS_LENS
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     map.insert(key, Some(lens.unwrap_or_default()));
                 });
             }
@@ -1216,7 +1220,9 @@ impl RealityServer {
         let key = format!("{} {} {}", self.settings.dest, sni, alpn_code);
 
         let cached_lens = {
-            let map = GLOBAL_POST_HANDSHAKE_RECORDS_LENS.read().unwrap();
+            let map = GLOBAL_POST_HANDSHAKE_RECORDS_LENS
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.get(&key).cloned().flatten()
         };
         let lens = match cached_lens {
@@ -1225,7 +1231,9 @@ impl RealityServer {
                 let probed = probe_dest_post_handshake_lens(&self.settings.dest, sni, alpn_code)
                     .await
                     .unwrap_or_default();
-                let mut map = GLOBAL_POST_HANDSHAKE_RECORDS_LENS.write().unwrap();
+                let mut map = GLOBAL_POST_HANDSHAKE_RECORDS_LENS
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.insert(key, Some(probed.clone()));
                 probed
             }

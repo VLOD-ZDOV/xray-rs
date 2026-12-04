@@ -466,10 +466,13 @@ impl ServerConnector {
         let dialer = self
             .dialer
             .read()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .with_resolved_tcp_connector(connector);
-        *self.dialer.write().unwrap() = dialer;
+        *self
+            .dialer
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = dialer;
     }
 
     pub async fn connect(&self) -> io::Result<BoxedTransportStream> {
@@ -490,7 +493,11 @@ impl ServerConnector {
             xray_routing::Network::Tcp,
         );
 
-        let dialer = self.dialer.read().unwrap().clone();
+        let dialer = self
+            .dialer
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         timeout(CONNECT_TIMEOUT, async {
             if let Some(kcp_settings) = &self.kcp {
                 let candidate = candidates[0];
