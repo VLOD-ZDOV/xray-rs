@@ -1,4 +1,5 @@
-use crate::client::{Stop, IP_PACKET_QUEUE, STREAM_BUFFER};
+use crate::client::{Stop, IP_PACKET_QUEUE};
+const STREAM_BUFFER: usize = 64 * 1024;
 use crate::io as transport;
 use crate::stack::{tcp_socket, Packets};
 use bytes::BytesMut;
@@ -92,7 +93,7 @@ impl Server {
             stop: stop.clone(),
             carrier: watch::channel(None).0,
             masks: None,
-            reserved: config.reserved,
+            reserved: (config.reserved != [0; 3]).then_some(config.reserved),
             amnezia: None,
             cps_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             listen_addr: Some(config.listen_addr),
@@ -554,7 +555,11 @@ impl ServerStack {
                                 if !self.flows.values().any(|f| f.src == src && f.dst == dst) {
                                     let (bridge_app, bridge_stack) =
                                         tokio::io::duplex(STREAM_BUFFER);
-                                    let mut socket = tcp_socket(1024 * 1024, None);
+                                    let mut socket = tcp_socket(
+                                        tcp::SocketBuffer::new(vec![0; 1024 * 1024]),
+                                        tcp::SocketBuffer::new(vec![0; 1024 * 1024]),
+                                        None,
+                                    );
                                     let _ = socket.set_receive_window_limit(1024 * 1024);
                                     if socket
                                         .listen(IpEndpoint::new(dst.ip().into(), dst.port()))

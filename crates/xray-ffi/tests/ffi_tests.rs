@@ -1068,6 +1068,21 @@ fn ffi_atomically_replaces_routing_policy_and_preserves_failed_revision() {
     let retained = read_snapshot_json(core, xray_core_routing_policy_snapshot_json, &mut err);
     assert_eq!(retained["revision"], 1);
 
+    // Comments are stripped as in a whole configuration, scope check included.
+    let commented = CString::new(
+        "# policy\n{\"routing\": { // as Xray-core reads it\n \"domainStrategy\": \"AsIs\", /* none */ \"rules\": []}}",
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { xray_core_replace_routing_policy_json(core, commented.as_ptr(), &mut err) },
+        XrayStatus::Ok,
+        "{}",
+        error_message(err)
+    );
+    let commented = read_snapshot_json(core, xray_core_routing_policy_snapshot_json, &mut err);
+    assert_eq!(commented["revision"], 2);
+    assert_eq!(commented["domainStrategy"], "asIs");
+
     assert_eq!(unsafe { xray_core_stop(core, &mut err) }, XrayStatus::Ok);
     unsafe { xray_core_free(core) };
 }
@@ -2392,6 +2407,45 @@ fn ffi_fd_tun_darwin_utun_bridges_icmp_echo_reply() {
 }
 
 #[test]
+fn ffi_tun_push_packet_drops_on_a_full_queue_and_never_waits() {
+    // The host's thread must not block in the core: a full inbound queue is a
+    // drop, counted and reported, as before the fd pump learned to wait.
+    let mut err = std::ptr::null_mut();
+    let core = loaded_core(&mut err);
+    let core_addr = core as usize;
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let core = core_addr as *mut xray_ffi::XrayCoreHandle;
+        let packet = [0x45, 0, 0, 20];
+        let mut err = std::ptr::null_mut();
+        // The default profile's inbound queue holds 1024 packets; nothing
+        // drains it because the core was not started.
+        let statuses: Vec<XrayStatus> = (0..1025)
+            .map(|_| unsafe { xray_tun_push_packet(core, packet.as_ptr(), packet.len(), &mut err) })
+            .collect();
+        unsafe { xray_error_free(err) };
+        done.send(statuses).unwrap();
+    });
+    let statuses = finished
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("xray_tun_push_packet returned instead of waiting");
+    assert!(statuses[..1024]
+        .iter()
+        .all(|status| *status == XrayStatus::Ok));
+    assert_eq!(statuses[1024], XrayStatus::TunError);
+
+    let mut stats = XrayTunStats::default();
+    let status = unsafe { xray_tun_stats(core, &mut stats, &mut err) };
+    assert_eq!(status, XrayStatus::Ok);
+    assert_eq!(stats.inbound_packets, 1024);
+    assert_eq!(stats.inbound_dropped_packets, 1);
+    assert_eq!(stats.dropped_packets, 1);
+    unsafe {
+        xray_core_free(core);
+    }
+}
+
+#[test]
 fn ffi_tun_push_packet_updates_stats() {
     let mut err = std::ptr::null_mut();
     let core = loaded_core(&mut err);
@@ -2453,6 +2507,12 @@ fn ffi_tun_push_packet_updates_stats() {
     assert_eq!(stats.tun_fd_write_loop_exits, 0);
     assert_eq!(stats.tun_fd_transient_io_errors, 0);
     assert_eq!(stats.udp_oversize_datagrams, 0);
+    // A loaded core that was not started runs no TUN loop and no fd pump.
+    assert_eq!(stats.tun_loop_turns, 0);
+    assert_eq!(stats.tun_stack_polls, 0);
+    assert_eq!(stats.tun_fd_read_calls, 0);
+    assert_eq!(stats.tun_fd_read_would_block, 0);
+    assert_eq!(stats.tun_fd_write_calls, 0);
 
     unsafe {
         xray_core_free(core);
@@ -2486,12 +2546,13 @@ fn ffi_tun_stats_accepts_legacy_v1_prefix_without_overwriting_tail() {
         legacy_size,
         std::mem::offset_of!(XrayTunStats, tun_fd_read_loop_exits)
     );
-    // Three TUN-fd counters, then `udp_oversize_datagrams` (ABI 1.16).
-    assert_eq!(current_size, legacy_size + 4 * std::mem::size_of::<u64>());
+    // Three TUN-fd counters, `udp_oversize_datagrams` (ABI 1.16), then five
+    // TUN path counters (ABI 1.19).
+    assert_eq!(current_size, legacy_size + 9 * std::mem::size_of::<u64>());
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(legacy_size, 560);
-        assert_eq!(current_size, 592);
+        assert_eq!(current_size, 632);
     }
 
     let mut guarded = GuardedLegacyXrayTunStats {

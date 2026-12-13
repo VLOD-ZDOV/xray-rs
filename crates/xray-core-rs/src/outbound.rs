@@ -36,6 +36,7 @@ pub(crate) use domain_strategy::DomainStrategyResolver;
 mod mux;
 mod preconnect;
 mod routing;
+mod server_udp;
 pub(crate) mod socket_options;
 pub(crate) mod xdrive;
 mod xhttp;
@@ -352,6 +353,8 @@ struct DnsOutboundPayload {
     stream_network: Network,
     tcp_connector: DnsTcpConnector,
     happy_eyeballs: DnsHappyEyeballsMode,
+    socket_options: Option<Arc<xray_transport::SocketOptions>>,
+    address_port: xray_config::AddressPortStrategy,
     conn_idle_timeout: Duration,
     operation_timeout: Duration,
 }
@@ -443,9 +446,148 @@ pub enum UdpOutbound {
     Hysteria(HysteriaOutbound),
     Wireguard(WireguardOutbound),
     Masque(MasqueOutbound),
+    /// An outbound under `dialerProxy`; `UdpOutbound::into_flow` opens it.
+    /// For Shadowsocks and SOCKS, whose datagrams leave beside their stream,
+    /// `hop` is the hop's UDP outbound that carries them, or why it cannot.
+    Chained {
+        outbound: Box<UdpOutbound>,
+        proxy: Box<TcpOutbound>,
+        hop: Option<Box<ChainedDatagrams>>,
+    },
 }
 
+/// The hop's UDP outbound that carries a chained outbound's server
+/// datagrams, or why the hop cannot.
+#[derive(Debug, Clone)]
+pub struct ChainedDatagrams(Result<UdpOutbound, CachedOutboundError>);
+
 impl UdpOutbound {
+    /// The outbound a UDP flow opens, and for a `dialerProxy` chain the
+    /// dialer that carries it through the hops, as the TCP path builds it.
+    /// Anything else comes back as it is, with no dialer.
+    pub(crate) async fn into_flow(
+        self,
+        target: &Target,
+        bootstrap: &dyn DnsResolver,
+        dialer: &TransportDialer,
+        source: Option<InboundSource>,
+    ) -> Result<(Self, Option<TransportDialer>), CoreError> {
+        self.check_datagram_hops(Some(target))?;
+        let Self::Chained {
+            outbound,
+            proxy,
+            hop,
+        } = self
+        else {
+            return Ok((self, None));
+        };
+        let chained = prepare_outbound_proxy_dialer(&proxy, bootstrap, dialer, source).await?;
+        let chained = match hop {
+            Some(hop) => chained.with_datagram_hop(Arc::new(server_udp::DatagramHop {
+                hop: hop.0,
+                dialer: dialer.clone(),
+                source,
+            })),
+            None => chained,
+        };
+        Ok((*outbound, Some(chained)))
+    }
+
+    /// Reject known UDP errors before the TCP chain looks up any server.
+    /// SOCKS supplies the relay target only after UDP ASSOCIATE.
+    fn check_datagram_hops(&self, target: Option<&Target>) -> Result<(), CoreError> {
+        let Self::Chained {
+            outbound,
+            hop: Some(hop),
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let server = match outbound.as_ref() {
+            Self::Shadowsocks2022(shadowsocks) if shadowsocks.udp_is_native(target)? => {
+                Some(shadowsocks.udp_server())
+            }
+            Self::Socks(_) => None,
+            _ => return Ok(()),
+        };
+        let hop = hop
+            .0
+            .as_ref()
+            .map_err(|error| error.clone().into_core_error())?;
+        hop.check_datagram_hops(server.as_ref())
+    }
+
+    /// Whether a UDP flow to `target` may share one leg, a socket or a
+    /// session, with the other destinations of its client port that route to
+    /// the same outbound; see [`crate::udp_cone`].
+    pub(crate) fn full_cone(&self, target: &Target) -> bool {
+        match self {
+            Self::Freedom(freedom) => freedom.udp_full_cone(),
+            Self::Vless(vless) => vless.udp_full_cone(target),
+            Self::Trojan(trojan) => trojan.udp_full_cone(target),
+            Self::Vmess(vmess) => vmess.udp_full_cone(target),
+            Self::Shadowsocks2022(shadowsocks) => shadowsocks.udp_full_cone(target),
+            Self::Socks(_) | Self::Hysteria(_) => true,
+            // A connected socket in the stack, to one peer.
+            Self::Wireguard(_) | Self::Masque(_) => false,
+            Self::Chained { outbound, .. } => outbound.full_cone(target),
+        }
+    }
+
+    /// The carrier a UDP flow to `target` opens a stream of its own on: a
+    /// stream outbound whose flow no Mux.Cool or `testpre` connection takes.
+    fn own_stream_carrier(&self, target: &Target) -> Option<&StreamCarrier> {
+        match self {
+            Self::Vless(vless)
+                if !vless.udp_uses_mux(target) && vless.payload.pre_connections.is_none() =>
+            {
+                Some(vless.carrier())
+            }
+            Self::Trojan(trojan) if !trojan.udp_uses_mux(target) => Some(trojan.carrier()),
+            Self::Vmess(vmess) if !vmess.udp_uses_mux(target) => Some(vmess.carrier()),
+            _ => None,
+        }
+    }
+
+    /// The outbound a UDP flow from a VLESS reverse proxy meets: under a
+    /// chain whose connection carries this flow alone, the freedom the chain
+    /// ends on refuses it at its dial, as [`TcpOutbound::for_reverse`] does.
+    pub(crate) fn for_reverse(self, target: &Target) -> Self {
+        match self {
+            // The hop's own chain is not converted for reverse sessions, so
+            // its freedom could not refuse: such a flow fails closed instead.
+            Self::Chained {
+                outbound,
+                proxy,
+                hop: Some(_),
+            } => Self::Chained {
+                outbound,
+                proxy,
+                hop: Some(Box::new(ChainedDatagrams(Err(
+                    CachedOutboundError::UnsupportedOutboundProxyNetwork(
+                        "UDP of a reverse session through a hop",
+                    ),
+                )))),
+            },
+            Self::Chained {
+                outbound,
+                proxy,
+                hop,
+            } if outbound
+                .own_stream_carrier(target)
+                .is_some_and(StreamCarrier::opens_a_connection_per_stream) =>
+            {
+                Self::Chained {
+                    outbound,
+                    proxy: Box::new(proxy.for_reverse()),
+                    hop,
+                }
+            }
+            outbound => outbound,
+        }
+    }
+
     /// Whether a UDP flow from a VLESS reverse proxy to `target` is refused
     /// before it dials, because a freedom fragment outbound is folded into
     /// this one and its final rules do not allow the server, as Xray-core's
@@ -469,6 +611,27 @@ impl UdpOutbound {
             }
             // SOCKS dials its control connection.
             Self::Socks(socks) => (socks.carrier(), Network::Tcp),
+            // Over an XHTTP carrier, whose connections flows share, the
+            // freedom the chain ends on decides for the server before
+            // anything is dialed; see [`TcpOutbound::reverse_refusal`].
+            Self::Chained {
+                outbound, proxy, ..
+            } => {
+                return match outbound.own_stream_carrier(target) {
+                    Some(carrier) if carrier.is_xhttp() => {
+                        chain_end_refusal(proxy, carrier.server.clone(), resolver)
+                            .await
+                            .map(|hold| hold.is_some())
+                    }
+                    // The chain dials for this flow alone, so a refusal
+                    // further down still applies.
+                    Some(carrier) if carrier.opens_a_connection_per_stream() => proxy
+                        .reverse_refusal(resolver, dialer)
+                        .await
+                        .map(|hold| hold.is_some()),
+                    _ => Ok(false),
+                };
+            }
             _ => return Ok(false),
         };
         let Some(rules) = &carrier.folded_fragment_rules else {
@@ -532,6 +695,7 @@ impl DnsOutbound {
             Network::Tcp,
             DnsTcpConnector::Static(ConnectorConfig::Tcp),
             DnsHappyEyeballsMode::DnsDefault,
+            None,
             conn_idle_timeout,
         )
     }
@@ -551,6 +715,7 @@ impl DnsOutbound {
             stream.network,
             tcp_connector,
             happy_eyeballs,
+            stream.socket_options.as_ref(),
             conn_idle_timeout,
         ))
     }
@@ -560,6 +725,7 @@ impl DnsOutbound {
         stream_network: Network,
         tcp_connector: DnsTcpConnector,
         happy_eyeballs: DnsHappyEyeballsMode,
+        socket_options: Option<&xray_config::SocketOptions>,
         conn_idle_timeout: Duration,
     ) -> Self {
         let policy = CompiledDnsOutboundPolicy::new(&settings);
@@ -573,6 +739,10 @@ impl DnsOutbound {
                 stream_network,
                 tcp_connector,
                 happy_eyeballs,
+                socket_options: socket_options.and_then(socket_options::compile_options),
+                address_port: socket_options
+                    .map(|options| options.address_port_strategy)
+                    .unwrap_or_default(),
                 conn_idle_timeout,
                 operation_timeout,
             }),
@@ -630,6 +800,28 @@ impl DnsOutbound {
 
     pub(crate) fn happy_eyeballs_mode(&self) -> DnsHappyEyeballsMode {
         self.payload.happy_eyeballs
+    }
+
+    pub(crate) fn dialer<'a>(
+        &self,
+        dialer: &'a TransportDialer,
+    ) -> std::borrow::Cow<'a, TransportDialer> {
+        socket_options::dialer(dialer, self.payload.socket_options.as_ref())
+    }
+
+    /// Only the socket destination changes. TLS still uses the DNS rewrite target.
+    pub(crate) async fn redirected_dial_target(
+        &self,
+        target: &Target,
+        dialer: &TransportDialer,
+    ) -> Option<Target> {
+        let strategy = self.payload.address_port;
+        if strategy == xray_config::AddressPortStrategy::None
+            || !matches!(target.addr, RoutingTargetAddr::Domain(_))
+        {
+            return None;
+        }
+        address_port::redirect(strategy, target, dialer.record_resolver().as_ref()).await
     }
 
     pub(crate) fn supports_direct_udp(&self) -> bool {
@@ -756,6 +948,23 @@ impl VlessTcpOutbound {
                     || Arc::new(CarrierOpener(Arc::downgrade(&self.payload))),
                 )))
             }
+        }
+    }
+
+    /// Whether a UDP flow to `target` may share its session with the
+    /// client port's other destinations: on its own XUDP stream, whose
+    /// frames name each datagram's address, and not on a Mux.Cool child or
+    /// native UDP, which have one destination, nor for the UDP/443 that
+    /// Vision refuses.
+    pub(crate) fn udp_full_cone(&self, target: &Target) -> bool {
+        match self.mux_pool(target) {
+            Ok(Some(_)) => false,
+            Ok(None) => {
+                let vision = validate_outbound_flow(self).is_ok_and(|flow| flow.uses_vision());
+                (vision || should_use_xudp_for_udp_target(target))
+                    && !(is_udp443_target(target) && self.blocks_udp443())
+            }
+            Err(_) => false,
         }
     }
 
@@ -903,6 +1112,16 @@ impl FreedomOutbound {
         xray_transport::MaskedUdpSocket::connect(socket, target, masks, protector)
             .await
             .map(FreedomUdpSocket::Masked)
+    }
+
+    /// Whether this outbound's UDP flows from one client port may share one
+    /// socket: not when `redirect` sends them elsewhere, nor when the PROXY
+    /// header, noises or `finalmask.udp` go to each destination on its own.
+    pub(crate) fn udp_full_cone(&self) -> bool {
+        self.redirect.is_none()
+            && self.proxy_protocol.is_none()
+            && self.noises.is_none()
+            && self.udp_masks.is_none()
     }
 
     /// Whether `finalmask.udp` shapes this outbound's UDP flows.
@@ -1308,10 +1527,36 @@ struct OutboundProxyTcpConnector {
     transport_dialer: TransportDialer,
     /// The client of the connection the chain carries.
     source: Option<InboundSource>,
+    /// Whether the hop is handed the next server's name rather than its
+    /// addresses.
+    resolves_server_names: bool,
 }
 
 #[async_trait]
 impl ResolvedTcpConnector for OutboundProxyTcpConnector {
+    /// A proxy hop is handed the name; a freedom hop looks it up with its
+    /// own domain strategy, as Xray-core's freedom resolves its destination.
+    async fn lookup_server(
+        &self,
+        domain: &str,
+        port: u16,
+        resolver: &dyn DnsResolver,
+    ) -> Option<Result<Vec<SocketAddr>, TransportError>> {
+        if self.resolves_server_names {
+            return Some(Ok(Vec::new()));
+        }
+        let TcpOutbound::Freedom(freedom) = self.outbound.primary() else {
+            return None;
+        };
+        let resolver = DomainStrategyResolver::new(resolver, freedom.domain_strategy());
+        Some(
+            resolver
+                .resolve_all(domain, port)
+                .await
+                .map(|lookup| lookup.socket_addrs().to_vec()),
+        )
+    }
+
     async fn connect_resolved(
         &self,
         original_target: &Target,
@@ -1512,6 +1757,7 @@ fn prepare_outbound_proxy_dialer<'a>(
                 server_candidates,
                 transport_dialer: connector_dialer,
                 source,
+                resolves_server_names: !proxy_chain_requires_local_resolution(proxy),
             })),
         )
     })
@@ -2105,13 +2351,6 @@ fn build_outbound_proxy_edges(
             (OutboundSettings::Loopback(_), _) => Some("loopback outbounds are not TCP carriers"),
             (OutboundSettings::Hysteria(_), _) => Some("Hysteria chaining is unsupported"),
             (OutboundSettings::Wireguard(_), _) => Some("WireGuard chaining is unsupported"),
-            (
-                _,
-                StreamSettings {
-                    security: StreamSecurity::Reality(_),
-                    ..
-                },
-            ) => Some("REALITY over a preconnected stream is unsupported"),
             (
                 _,
                 StreamSettings {
@@ -2968,10 +3207,9 @@ impl OutboundSelectionOverlay {
         } else {
             let mut count = 0usize;
             for baseline in &settings.baselines {
-                let baseline_ms = baseline.as_millis();
-                let threshold = baseline_ms
-                    .saturating_mul(baseline_ms)
-                    .saturating_mul(u128::from(COST_MILLIONTHS_ONE));
+                // One score unit is a millionth of a square millisecond (10^6 ns²).
+                // Round the threshold up so a score strictly below it stays eligible.
+                let threshold = baseline.as_nanos().saturating_pow(2).div_ceil(1_000_000);
                 while count < candidates.len() && candidates[count].0 < threshold {
                     count += 1;
                 }
@@ -4462,10 +4700,7 @@ impl OutboundFactory {
             return Err(CachedOutboundError::UnsupportedOutboundNetwork);
         }
 
-        if outbound.proxy_settings.is_some() {
-            return Err(CachedOutboundError::UnsupportedOutboundProxyNetwork("UDP"));
-        }
-        match &outbound.settings {
+        let compiled = match &outbound.settings {
             OutboundSettings::Hysteria(_) => self
                 .cached_hysteria_outbound(node)
                 .map(UdpOutbound::Hysteria),
@@ -4507,6 +4742,55 @@ impl OutboundFactory {
                 self.cached_vless_outbound(node)
                     .map(|outbound| UdpOutbound::Vless(Box::new(outbound)))
             }
+        }?;
+        if self.graph.proxy_target(node).is_none() {
+            return Ok(compiled);
+        }
+        // Xray-core's freedom hands such a flow to the hop as UDP of its own.
+        if matches!(compiled, UdpOutbound::Freedom(_)) {
+            return Err(CachedOutboundError::UnsupportedOutboundProxyNetwork(
+                "freedom UDP",
+            ));
+        }
+        // Shadowsocks' and SOCKS' datagrams ride the hop's own UDP.
+        let hop = matches!(
+            compiled,
+            UdpOutbound::Shadowsocks2022(_) | UdpOutbound::Socks(_)
+        )
+        .then(|| Box::new(ChainedDatagrams(self.compile_datagram_hop(node))));
+        // The node's own TCP compile, with its chain and its refusals.
+        match self.cached_tcp_outbound(node) {
+            Ok(TcpOutbound::Chained { proxy, .. }) => Ok(UdpOutbound::Chained {
+                outbound: Box::new(compiled),
+                proxy,
+                hop,
+            }),
+            Ok(_) => Err(CachedOutboundError::NoSupportedOutbound),
+            Err(error) => Err(CachedOutboundError::from_core_error(error)),
+        }
+    }
+
+    /// The UDP outbound of the hop `node` dials through, which carries its
+    /// server datagrams; a freedom or HTTP hop is refused by name, as the
+    /// flow opens.
+    fn compile_datagram_hop(
+        &self,
+        node: OutboundNodeId,
+    ) -> Result<UdpOutbound, CachedOutboundError> {
+        let hop = self
+            .graph
+            .proxy_target(node)
+            .ok_or(CachedOutboundError::NoSupportedOutbound)?;
+        match self.graph.configured_outbound(hop).map(|hop| &hop.settings) {
+            Some(OutboundSettings::Freedom(_)) => Err(
+                CachedOutboundError::UnsupportedOutboundProxyNetwork("UDP through a freedom hop"),
+            ),
+            Some(OutboundSettings::Http(_)) => Err(
+                CachedOutboundError::UnsupportedOutboundProxyNetwork("UDP through an HTTP hop"),
+            ),
+            _ => self
+                .cached_udp_outbound(hop)
+                .map_err(CachedOutboundError::from_core_error),
         }
     }
 
@@ -4941,18 +5225,14 @@ pub(crate) async fn open_tcp_stream_with_resolvers_and_dialer(
             }
         }
         // A freedom hop is handed the server address as its destination, and
-        // Xray-core's freedom resolves that with its own domain strategy.
-        let strategy = match proxy.primary() {
-            TcpOutbound::Freedom(freedom) => freedom.domain_strategy(),
-            _ => DomainStrategy::AsIs,
-        };
-        let bootstrap = DomainStrategyResolver::new(bootstrap_resolver, strategy);
+        // Xray-core's freedom resolves that with its own domain strategy: the
+        // chained dialer looks it up so (`lookup_server`), for UDP alike.
         if let (Some(source), TcpOutbound::Http(http)) = (source, outbound.primary()) {
             if http.names_the_client() {
                 return Box::pin(open_http_tcp_stream(
                     http,
                     target,
-                    &bootstrap,
+                    bootstrap_resolver,
                     &proxy_dialer,
                     requires_local_resolution,
                     source.addr,
@@ -4964,7 +5244,7 @@ pub(crate) async fn open_tcp_stream_with_resolvers_and_dialer(
             outbound.primary(),
             target,
             destination_resolver,
-            &bootstrap,
+            bootstrap_resolver,
             &proxy_dialer,
             requires_local_resolution,
         )
@@ -5613,9 +5893,10 @@ async fn open_reverse_carrier(
     let bootstrap = DomainStrategyResolver::new(bootstrap_resolver, strategy);
     let (server, download) = if proxy_chain_requires_local_resolution(proxy) {
         (
+            // The chained dialer applies the freedom's strategy itself.
             vless
                 .carrier()
-                .resolve_server(&bootstrap, &proxy_dialer)
+                .resolve_server(bootstrap_resolver, &proxy_dialer)
                 .await?,
             vless
                 .carrier()
@@ -7328,28 +7609,46 @@ mod tests {
         );
     }
 
+    /// Xray-core runs REALITY over whatever a `dialerProxy` returns, and a
+    /// REALITY outbound can carry another; so the graph takes it in either
+    /// position.
     #[test]
-    fn outbound_graph_rejects_reality_inside_a_proxy_chain() {
+    fn outbound_graph_accepts_reality_on_either_end_of_a_proxy_chain() {
+        let reality = || {
+            StreamSecurity::Reality(RealitySettings {
+                server_name: "server.example".to_owned(),
+                fingerprint: "chrome".to_owned(),
+                public_key: [7; 32],
+                short_id: RealityShortId::try_from_slice(&[1, 2, 3, 4]).unwrap(),
+                spider_x: "/".to_owned(),
+                mldsa65_verify: None,
+            })
+        };
+        // The hop it names is REALITY.
         let mut config = direct_selection_config();
         let mut proxy = direct_selection_vless("proxy");
-        proxy.stream.security = StreamSecurity::Reality(RealitySettings {
-            server_name: "server.example".to_owned(),
-            fingerprint: "chrome".to_owned(),
-            public_key: [7; 32],
-            short_id: RealityShortId::try_from_slice(&[1, 2, 3, 4]).unwrap(),
-            spider_x: "/".to_owned(),
-            mldsa65_verify: None,
-        });
+        proxy.stream.security = reality();
         config.outbounds = vec![direct_selection_freedom("entry"), proxy];
         config.outbounds[0].proxy_settings = Some(OutboundProxySettings {
             tag: "proxy".to_owned(),
             transport_layer: true,
         });
+        OutboundGraph::new(Arc::new(config))
+            .validate_proxy_chains()
+            .expect("a REALITY hop carries the chain");
 
-        assert!(matches!(
-            OutboundGraph::new(Arc::new(config)).validate_proxy_chains(),
-            Err(OutboundProxyGraphError::UnsupportedNode { outbound, .. }) if outbound == "proxy"
-        ));
+        // The outbound that has dialerProxy is REALITY.
+        let mut config = direct_selection_config();
+        let mut entry = direct_selection_vless("entry");
+        entry.stream.security = reality();
+        config.outbounds = vec![entry, direct_selection_freedom("exit")];
+        config.outbounds[0].proxy_settings = Some(OutboundProxySettings {
+            tag: "exit".to_owned(),
+            transport_layer: true,
+        });
+        OutboundGraph::new(Arc::new(config))
+            .validate_proxy_chains()
+            .expect("REALITY runs over the chained stream");
     }
 
     #[tokio::test]
@@ -7970,30 +8269,37 @@ mod tests {
         assert_eq!(connector.calls.load(Ordering::SeqCst), 1);
     }
 
+    /// UDP riding a VLESS outbound's stream goes through its chain; a
+    /// freedom's would be UDP of its own on the hop, refused by name.
     #[test]
-    fn udp_selection_rejects_a_tcp_only_proxy_chain() {
-        let mut config = direct_selection_config();
-        config.outbounds = vec![
-            direct_selection_freedom("entry"),
-            direct_selection_freedom("exit"),
-        ];
-        config.outbounds[0].proxy_settings = Some(OutboundProxySettings {
-            tag: "exit".to_owned(),
-            transport_layer: true,
-        });
-        config.default_outbound_tag = Some("entry".to_owned());
-        config.routing.rules.clear();
-        let router = OutboundRouter::new(Arc::new(config));
+    fn udp_selection_takes_a_vless_chain_and_refuses_a_freedom_one() {
         let target = Target::new(
             RoutingTargetAddr::Domain("dns.example".to_owned()),
             53,
             RoutingNetwork::Udp,
         );
-
-        assert!(matches!(
-            router.select_udp_outbound_for_session(None, &target),
-            Err(CoreError::UnsupportedOutboundProxyNetwork("UDP"))
-        ));
+        for (entry, refusal) in [
+            (direct_selection_vless("entry"), None),
+            (
+                direct_selection_freedom("entry"),
+                Some("outbound chaining does not support freedom UDP"),
+            ),
+        ] {
+            let mut config = direct_selection_config();
+            config.outbounds = vec![entry, direct_selection_freedom("exit")];
+            config.outbounds[0].proxy_settings = Some(OutboundProxySettings {
+                tag: "exit".to_owned(),
+                transport_layer: true,
+            });
+            config.default_outbound_tag = Some("entry".to_owned());
+            config.routing.rules.clear();
+            let selected = OutboundRouter::new(Arc::new(config))
+                .select_udp_outbound_for_session(None, &target);
+            match refusal {
+                None => assert!(matches!(selected, Ok(UdpOutbound::Chained { .. }))),
+                Some(message) => assert_eq!(selected.unwrap_err().to_string(), message),
+            }
+        }
     }
 
     fn selector_group_config(strategy: RoutingBalancerStrategy) -> CoreConfig {
@@ -8655,6 +8961,43 @@ mod tests {
             .select_tcp_outbound_for_session(None, &target)
             .unwrap();
         assert!(matches!(selected, TcpOutbound::Freedom(_)));
+    }
+
+    #[test]
+    fn least_load_fractional_baseline_compares_weighted_deviation_strictly() {
+        for (second_ms, cost_millionths, baseline_ns, expected_tag) in [
+            (12, 1_000_000, 1_000_000, "direct"),
+            (12, 1_000_000, 1_500_000, "proxy-a"),
+            (12, 2_250_000, 1_500_000, "direct"),
+            (12, 2_250_000, 1_500_001, "proxy-a"),
+            (10, 1_000_000, 1, "proxy-a"),
+        ] {
+            let settings = RoutingLeastLoadSettings {
+                baselines: vec![Duration::from_nanos(baseline_ns)],
+                costs: vec![xray_config::RoutingLeastLoadCost {
+                    tag_substring: "proxy-a".to_owned(),
+                    value_millionths: cost_millionths,
+                }],
+                ..Default::default()
+            };
+            let (router, proxy_a, _) = burst_selector_router(
+                RoutingBalancerStrategy::LeastLoad(settings),
+                2,
+                Duration::from_secs(60),
+            );
+            for delay_ms in [10, second_ms] {
+                router.selection().record_health_success(
+                    proxy_a,
+                    Duration::from_millis(delay_ms),
+                    1_000,
+                );
+            }
+            assert_eq!(
+                selected_tag(&router).as_deref(),
+                Some(expected_tag),
+                "second probe {second_ms} ms, cost {cost_millionths} millionths, baseline {baseline_ns} ns"
+            );
+        }
     }
 
     #[test]
@@ -10377,9 +10720,11 @@ mod tests {
     /// `resolve_user_agent`'s three browser arms resolve through the masquerade
     /// draw rather than through the configured string, so a refusal that fired
     /// on one of them would be refusing a value the user did not write. The
-    /// last row is the other half: `http` and `httpguts` both accept a byte
-    /// above `0x7f`, so an outbound whose user agent is not ASCII at all still
-    /// builds — a divergence would be silently narrowing what runs.
+    /// last two rows are the other half: `http`'s byte constructor and
+    /// `httpguts` both accept a byte above `0x7f` and a tab, so an outbound
+    /// whose user agent is not ASCII at all still builds — a divergence would
+    /// be silently narrowing what runs. `http` 1.6.0 made its string
+    /// constructors ASCII-only, which is the divergence this row caught.
     #[test]
     fn a_sendable_user_agent_still_builds_whatever_it_looks_like() {
         for configured in [
@@ -13191,7 +13536,8 @@ mod reverse_chain_tests {
         for (name, outbounds, expected) in cases {
             let (outbound, udp) = compile_all(Value::Array(outbounds));
             assert_eq!(refused(&outbound).await, expected, "{name}");
-            // UDP meets only the folded fragment, chains carrying no UDP.
+            // UDP riding the outbound's own stream meets the chain as its TCP
+            // does: Mux.Cool, `testpre` and gRPC are left alike.
             let udp_refused = match udp {
                 Some(udp) => udp
                     .reverse_refused(
@@ -13203,7 +13549,7 @@ mod reverse_chain_tests {
                     .expect("check UDP"),
                 None => false,
             };
-            assert_eq!(udp_refused, name == "a folded fragment", "{name}: UDP");
+            assert_eq!(udp_refused, expected, "{name}: UDP");
         }
     }
 
@@ -13390,5 +13736,937 @@ mod reverse_chain_tests {
                 assert!(ends_on_a_refusing_freedom(&chain), "{name}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod chain_udp_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use tokio::io::AsyncReadExt;
+    use xray_transport::{
+        HappyEyeballsConfig, ResolvedTcpConnector, SocketProtector, TransportError,
+    };
+
+    const ID: &str = "27848739-7e62-4138-9fd3-098a63964b6b";
+    const PSK: &str = "AQEBAQEBAQEBAQEBAQEBAQ==";
+
+    fn through(mut outbound: Value, hop: &str) -> Value {
+        outbound["streamSettings"]["sockopt"] = json!({"dialerProxy": hop});
+        outbound
+    }
+
+    fn vless(tag: &str, address: &str) -> Value {
+        json!({"tag": tag, "protocol": "vless",
+            "settings": {"address": address, "port": 443, "id": ID, "encryption": "none"},
+            "streamSettings": {}})
+    }
+
+    fn router(default: &str, outbounds: Vec<Value>) -> OutboundRouter {
+        let mut config =
+            xray_config::parse_xray_json(&json!({ "outbounds": outbounds }).to_string())
+                .unwrap_or_else(|error| panic!("{:?}", error.diagnostics))
+                .config;
+        config.default_outbound_tag = Some(default.to_owned());
+        config.routing.rules.clear();
+        OutboundRouter::new(Arc::new(config))
+    }
+
+    fn udp_target() -> Target {
+        Target::new(
+            RoutingTargetAddr::Ip(Ipv4Addr::new(192, 0, 2, 53).into()),
+            53,
+            RoutingNetwork::Udp,
+        )
+    }
+
+    /// Answers IP literals only: a chain whose hop resolves names must not
+    /// look the next server up here.
+    struct IpOnly;
+    #[async_trait]
+    impl DnsResolver for IpOnly {
+        async fn resolve(&self, domain: &str, _: u16) -> Result<SocketAddr, TransportError> {
+            panic!("{domain} was looked up beside the chain")
+        }
+    }
+
+    struct NoSocket;
+    impl SocketProtector for NoSocket {
+        fn protect(&self, _: xray_transport::SocketHandle) -> io::Result<()> {
+            panic!("a socket was created beside the chain")
+        }
+    }
+
+    /// The platform: records every TCP connection's address and keeps its
+    /// far end.
+    #[derive(Default)]
+    struct Platform {
+        dials: Mutex<Vec<Target>>,
+        candidates: Mutex<Vec<Vec<SocketAddr>>>,
+        peers: Mutex<Vec<tokio::io::DuplexStream>>,
+    }
+    #[async_trait]
+    impl ResolvedTcpConnector for Platform {
+        async fn connect_resolved(
+            &self,
+            target: &Target,
+            candidates: &[SocketAddr],
+            _: Option<&HappyEyeballsConfig>,
+        ) -> Result<BoxedTransportStream, TransportError> {
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            self.dials.lock().unwrap().push(target.clone());
+            self.candidates.lock().unwrap().push(candidates.to_vec());
+            self.peers.lock().unwrap().push(far);
+            Ok(Box::new(near))
+        }
+    }
+
+    /// UDP that rides the outbound's own stream goes through the chain, and
+    /// Shadowsocks' datagrams through the hop's own UDP, without a socket of
+    /// ours; a freedom's UDP would be UDP of its own on the hop, refused when
+    /// the flow is routed.
+    #[tokio::test]
+    async fn udp_selection_takes_a_chain_and_native_udp_rides_the_hop() {
+        let mut ss_mux = json!({"tag": "ss-mux", "protocol": "shadowsocks",
+            "settings": {"address": "server.test", "port": 443,
+                "method": "2022-blake3-aes-128-gcm", "password": PSK},
+            "mux": {"enabled": true, "concurrency": 4, "xudpConcurrency": 4}});
+        ss_mux = through(ss_mux, "hop");
+        let outbounds = vec![
+            through(vless("vless", "server.test"), "hop"),
+            through(
+                json!({"tag": "trojan", "protocol": "trojan",
+                "settings": {"address": "server.test", "port": 443, "password": "secret"}}),
+                "hop",
+            ),
+            through(
+                json!({"tag": "vmess", "protocol": "vmess",
+                "settings": {"address": "server.test", "port": 443, "id": ID,
+                    "security": "aes-128-gcm"}}),
+                "hop",
+            ),
+            ss_mux,
+            through(
+                json!({"tag": "ss", "protocol": "shadowsocks",
+                "settings": {"address": "server.test", "port": 443,
+                    "method": "2022-blake3-aes-128-gcm", "password": PSK}}),
+                "hop",
+            ),
+            through(
+                json!({"tag": "socks", "protocol": "socks",
+                "settings": {"address": "server.test", "port": 1080}}),
+                "hop",
+            ),
+            through(json!({"tag": "freedom", "protocol": "freedom"}), "hop"),
+            vless("hop", "127.0.0.1"),
+        ];
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_socket_protector(Arc::new(NoSocket))
+            .with_resolved_tcp_connector(Arc::new(Platform::default()));
+        for tag in ["vless", "trojan", "vmess", "ss-mux", "ss", "socks"] {
+            let router = router(tag, outbounds.clone());
+            let outbound = router
+                .select_udp_outbound_for_session(None, &udp_target())
+                .unwrap_or_else(|error| panic!("{tag}: {error}"));
+            assert!(matches!(outbound, UdpOutbound::Chained { .. }), "{tag}");
+            let (primary, chained) = outbound
+                .into_flow(&udp_target(), &IpOnly, &dialer, None)
+                .await
+                .unwrap();
+            let chained = chained.expect("a chain opens with a dialer of its own");
+            // SOCKS needs its server's answer first; see the interop tests.
+            if tag == "ss" {
+                datagram::open(&primary, &udp_target(), &IpOnly, &IpOnly, &chained, [0; 8])
+                    .await
+                    .unwrap_or_else(|error| panic!("{tag}: {error}"));
+            }
+        }
+        let Err(error) = router("freedom", outbounds.clone())
+            .select_udp_outbound_for_session(None, &udp_target())
+        else {
+            panic!("a freedom's UDP was taken through dialerProxy");
+        };
+        assert_eq!(
+            error.to_string(),
+            "outbound chaining does not support freedom UDP"
+        );
+        // An outbound without a chain compiles as it did, and opens with the
+        // flow's own dialer.
+        let (plain, dialer) = router("hop", outbounds)
+            .select_udp_outbound_for_session(None, &udp_target())
+            .unwrap()
+            .into_flow(
+                &udp_target(),
+                &IpOnly,
+                &TransportDialer::system().unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(plain, UdpOutbound::Vless(_)) && dialer.is_none());
+    }
+
+    /// A VLESS UDP flow through a VLESS hop: the platform sees one
+    /// connection, to the hop, whose request names the entry's server by
+    /// name, which nothing here looks up.
+    #[tokio::test]
+    async fn a_chained_udp_flow_rides_the_hop() {
+        let router = router(
+            "entry",
+            vec![
+                through(vless("entry", "server.test"), "hop"),
+                vless("hop", "127.0.0.1"),
+            ],
+        );
+        let platform = Arc::new(Platform::default());
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_socket_protector(Arc::new(NoSocket))
+            .with_resolved_tcp_connector(platform.clone());
+        let (primary, chained) = router
+            .select_udp_outbound_for_session(None, &udp_target())
+            .unwrap()
+            .into_flow(&udp_target(), &IpOnly, &dialer, None)
+            .await
+            .unwrap();
+        let UdpOutbound::Vless(entry) = primary else {
+            panic!("the entry compiles as VLESS");
+        };
+        let (mut stream, _) = open_vless_udp_stream_with_resolver_and_dialer(
+            &entry,
+            &udp_target(),
+            &IpOnly,
+            &chained.unwrap(),
+        )
+        .await
+        .unwrap();
+        stream.flush().await.unwrap();
+
+        let dials = platform.dials.lock().unwrap().clone();
+        assert_eq!(
+            dials,
+            [Target::new(
+                RoutingTargetAddr::Ip(Ipv4Addr::LOCALHOST.into()),
+                443,
+                RoutingNetwork::Tcp
+            )]
+        );
+        let mut peer = platform.peers.lock().unwrap().pop().unwrap();
+        let expected = encode_request_header(&VlessRequest {
+            user_id: uuid::Uuid::parse_str(ID).unwrap(),
+            command: VlessCommand::Tcp,
+            target: Target::new(
+                RoutingTargetAddr::Domain("server.test".to_owned()),
+                443,
+                RoutingNetwork::Tcp,
+            ),
+            flow: None,
+        })
+        .unwrap();
+        let mut received = vec![0; expected.len()];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+    }
+
+    /// A Mux pool belongs to its outbound, whose chain the config fixes: the
+    /// chained outbound's parent dials through the hop and is reused by its
+    /// later flows, TCP and UDP; an outbound with the same server and Mux
+    /// but no chain keeps a pool of its own, dialed directly.
+    #[tokio::test]
+    async fn a_mux_parent_belongs_to_its_outbounds_chain() {
+        let with_mux = |outbound: Value| {
+            let mut outbound = outbound;
+            outbound["mux"] = json!({"enabled": true, "concurrency": 4, "xudpConcurrency": 4});
+            outbound
+        };
+        let outbounds = vec![
+            through(with_mux(vless("chained", "127.0.0.1")), "hop"),
+            with_mux(vless("plain", "127.0.0.1")),
+            vless("hop", "127.0.0.2"),
+        ];
+        let platform = Arc::new(Platform::default());
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_resolved_tcp_connector(platform.clone());
+        let to =
+            |ip: [u8; 4]| Target::new(RoutingTargetAddr::Ip(ip.into()), 443, RoutingNetwork::Tcp);
+        // One router, so one compiled outbound, and pool, per tag.
+        let router = router("plain", outbounds);
+        let open_udp = |tag: &'static str| {
+            let node = router.select_configured_node_direct(Some(tag)).unwrap();
+            let outbound = router.factory.cached_udp_outbound(node).unwrap();
+            let dialer = dialer.clone();
+            async move {
+                let (primary, chained) = outbound
+                    .into_flow(&udp_target(), &IpOnly, &dialer, None)
+                    .await
+                    .unwrap();
+                let dialer = chained.unwrap_or(dialer);
+                datagram::open(&primary, &udp_target(), &IpOnly, &IpOnly, &dialer, [1; 8])
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let _plain = open_udp("plain").await;
+        assert_eq!(*platform.dials.lock().unwrap(), [to([127, 0, 0, 1])]);
+        let _chained = open_udp("chained").await;
+        assert_eq!(
+            *platform.dials.lock().unwrap(),
+            [to([127, 0, 0, 1]), to([127, 0, 0, 2])]
+        );
+        let _again = open_udp("chained").await;
+        assert_eq!(
+            platform.dials.lock().unwrap().len(),
+            2,
+            "the XUDP parent is reused"
+        );
+        // TCP rides the pool's other parent, through the same chain, once.
+        let tcp = router.select_tcp_outbound_direct(Some("chained")).unwrap();
+        let destination = Target::new(
+            RoutingTargetAddr::Domain("example.test".to_owned()),
+            80,
+            RoutingNetwork::Tcp,
+        );
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            streams.push(
+                open_tcp_stream_with_resolver_and_dialer(&tcp, &destination, &IpOnly, &dialer)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            *platform.dials.lock().unwrap(),
+            [to([127, 0, 0, 1]), to([127, 0, 0, 2]), to([127, 0, 0, 2])]
+        );
+    }
+
+    fn ends_on_a_refusing_freedom(outbound: &TcpOutbound) -> bool {
+        match outbound {
+            TcpOutbound::Chained { proxy, .. } => ends_on_a_refusing_freedom(proxy),
+            TcpOutbound::Freedom(freedom) => !freedom.final_rules().is_empty(),
+            _ => false,
+        }
+    }
+
+    /// The freedom a chain ends on refuses a VLESS reverse proxy's UDP flow as
+    /// it refuses its TCP: at its dial when the flow has a connection of its
+    /// own, before anything is dialed over XHTTP, and not at all over Mux.
+    #[tokio::test]
+    async fn the_chain_end_freedom_refuses_a_reverse_udp_flow() {
+        let link = json!({"tag": "link", "protocol": "freedom"});
+        let entry = |stream: Value| {
+            let mut outbound = vless("entry", "127.0.0.1");
+            outbound["streamSettings"] = stream;
+            through(outbound, "link")
+        };
+        let mut mux = entry(json!({}));
+        mux["mux"] = json!({"enabled": true, "concurrency": 4, "xudpConcurrency": 4});
+        let cases = [
+            ("raw", entry(json!({})), true, false),
+            ("XHTTP", entry(json!({"network": "xhttp"})), false, true),
+            ("Mux", mux, false, false),
+        ];
+        for (label, outbound, at_dial, before_dial) in cases {
+            let selected = router("entry", vec![outbound, link.clone()])
+                .select_udp_outbound_for_session(None, &udp_target())
+                .unwrap();
+            let refused = selected
+                .reverse_refused(&udp_target(), &IpOnly, &TransportDialer::system().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(refused, before_dial, "{label}: refused before the dial");
+            let UdpOutbound::Chained { proxy, .. } = selected.for_reverse(&udp_target()) else {
+                panic!("{label}: a chain");
+            };
+            assert_eq!(
+                ends_on_a_refusing_freedom(&proxy),
+                at_dial,
+                "{label}: at the dial"
+            );
+        }
+    }
+
+    /// The chaining refusals that stay, each with its exact text: where the
+    /// parser stops a config, where the graph does, and where the open does.
+    #[tokio::test]
+    async fn the_chaining_refusals_that_stay_keep_their_text() {
+        let wireguard = |tag: &str| {
+            json!({"tag": tag, "protocol": "wireguard", "settings": {
+                "secretKey": "4242424242424242424242424242424242424242424242424242424242424242",
+                "address": ["10.44.0.2/32"], "peers": [{
+                    "publicKey": "5353535353535353535353535353535353535353535353535353535353535353",
+                    "endpoint": "server.example:51820", "allowedIPs": ["0.0.0.0/0"]}]}})
+        };
+        let hysteria = |tag: &str| {
+            json!({"tag": tag, "protocol": "hysteria",
+                "settings": {"version": 2, "address": "server.example", "port": 443},
+                "streamSettings": {"network": "hysteria", "security": "tls",
+                    "tlsSettings": {"serverName": "server.example", "alpn": ["h3"]},
+                    "hysteriaSettings": {"version": 2, "auth": "synthetic-example-auth"}}})
+        };
+        let masque = |tag: &str| {
+            json!({"tag": tag, "protocol": "masque",
+                "settings": {"address": "masque.example", "port": 443},
+                "streamSettings": {"network": "masque", "security": "tls",
+                    "tlsSettings": {"serverName": "masque.example"}}})
+        };
+        let parse = |outbounds: Vec<Value>| {
+            xray_config::parse_xray_json(&json!({ "outbounds": outbounds }).to_string())
+        };
+        let hop = vless("hop", "127.0.0.1");
+
+        // The parser.
+        for (outbound, message) in [
+            (wireguard("entry"), "WireGuard chaining is unsupported"),
+            (
+                hysteria("entry"),
+                "Hysteria outbound chaining is unsupported",
+            ),
+            (masque("entry"), "MASQUE outbound chaining is unsupported"),
+        ] {
+            let error = parse(vec![through(outbound, "hop"), hop.clone()]).unwrap_err();
+            assert!(
+                error.diagnostics.iter().any(|d| d.message == message),
+                "{message}: {:?}",
+                error.diagnostics
+            );
+        }
+
+        // The graph.
+        let mut h3 = vless("entry", "127.0.0.1");
+        h3["streamSettings"] = json!({"network": "xhttp", "security": "tls",
+            "tlsSettings": {"serverName": "server.example", "alpn": ["h3"]}});
+        let mut download = vless("entry", "127.0.0.1");
+        download["streamSettings"] = json!({"network": "xhttp", "xhttpSettings": {
+            "mode": "packet-up", "downloadSettings": {"address": "127.0.0.1", "port": 443,
+                "network": "xhttp"}}});
+        let entry = through(vless("entry", "127.0.0.1"), "target");
+        let dns = json!({"tag": "target", "protocol": "dns"});
+        let wg_target = wireguard("target");
+        for (outbounds, message) in [
+            (
+                vec![entry.clone(), wg_target],
+                "WireGuard chaining is unsupported",
+            ),
+            (
+                vec![entry.clone(), hysteria("target")],
+                "Hysteria chaining is unsupported",
+            ),
+            (
+                vec![through(h3, "hop"), hop.clone()],
+                "XHTTP HTTP/3 uses QUIC rather than a TCP carrier",
+            ),
+            (
+                vec![through(download, "hop"), hop.clone()],
+                "XHTTP downloadSettings with outbound chaining is unsupported",
+            ),
+            (
+                vec![entry.clone(), dns],
+                "DNS outbounds are not TCP carriers",
+            ),
+        ] {
+            let config = parse(outbounds)
+                .unwrap_or_else(|error| panic!("{message}: {:?}", error.diagnostics))
+                .config;
+            match OutboundGraph::new(Arc::new(config)).validate_proxy_chains() {
+                Err(OutboundProxyGraphError::UnsupportedNode { reason, .. }) => {
+                    assert_eq!(reason, message)
+                }
+                other => panic!("{message}: {other:?}"),
+            }
+        }
+
+        // The open: a MASQUE hop, which the graph lets through.
+        let router = router("entry", vec![entry, masque("target")]);
+        let tcp = router.select_tcp_outbound().unwrap();
+        let destination = Target::new(
+            RoutingTargetAddr::Domain("example.test".to_owned()),
+            80,
+            RoutingNetwork::Tcp,
+        );
+        let Err(error) = open_tcp_stream_with_resolver_and_dialer(
+            &tcp,
+            &destination,
+            &IpOnly,
+            &TransportDialer::system().unwrap(),
+        )
+        .await
+        else {
+            panic!("a MASQUE hop carried a chain");
+        };
+        assert_eq!(
+            error.to_string(),
+            "outbound chaining does not support MASQUE"
+        );
+    }
+
+    /// The flow's client reaches the hop as it does for TCP: an HTTP hop
+    /// whose header names the source names the UDP flow's client.
+    #[tokio::test]
+    async fn a_chained_udp_flow_hands_the_hop_its_client() {
+        let hop = json!({"tag": "hop", "protocol": "http",
+            "settings": {"address": "127.0.0.1", "port": 8080,
+                "headers": {"X-Source": "{{.Source.Address}}"}}});
+        let router = router(
+            "entry",
+            vec![through(vless("entry", "server.test"), "hop"), hop],
+        );
+        let platform = Arc::new(Platform::default());
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_resolved_tcp_connector(platform.clone());
+        let client = InboundSource::udp(SocketAddr::from(([192, 0, 2, 77], 5353)));
+        let (primary, chained) = router
+            .select_udp_outbound_for_session(None, &udp_target())
+            .unwrap()
+            .into_flow(&udp_target(), &IpOnly, &dialer, Some(client))
+            .await
+            .unwrap();
+        let UdpOutbound::Vless(entry) = primary else {
+            panic!("the entry compiles as VLESS");
+        };
+        let chained = chained.unwrap();
+        // The CONNECT waits for an answer that never comes.
+        let open = tokio::spawn(async move {
+            let _ = open_vless_udp_stream_with_resolver_and_dialer(
+                &entry,
+                &udp_target(),
+                &IpOnly,
+                &chained,
+            )
+            .await;
+        });
+        let mut peer = loop {
+            if let Some(peer) = platform.peers.lock().unwrap().pop() {
+                break peer;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            peer.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+        open.abort();
+        let head = String::from_utf8(head).unwrap();
+        assert!(head.starts_with("CONNECT server.test:443 "), "{head}");
+        assert!(head.contains("\r\nX-Source: 192.0.2.77\r\n"), "{head}");
+    }
+
+    /// Answers `server.test` with an IPv6 address first, then an IPv4 one.
+    struct BothFamilies;
+    #[async_trait]
+    impl DnsResolver for BothFamilies {
+        async fn resolve(&self, domain: &str, port: u16) -> Result<SocketAddr, TransportError> {
+            Ok(self.resolve_all(domain, port).await?.socket_addrs()[0])
+        }
+        async fn resolve_all(
+            &self,
+            domain: &str,
+            port: u16,
+        ) -> Result<xray_transport::DnsLookup, TransportError> {
+            assert_eq!(domain, "server.test");
+            Ok(xray_transport::DnsLookup::new(
+                [
+                    SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                ],
+                None,
+            ))
+        }
+    }
+
+    /// A freedom hop looks the next server up with its own domain strategy,
+    /// for UDP as for TCP: both dial the same addresses.
+    #[tokio::test]
+    async fn udp_and_tcp_through_a_freedom_hop_take_the_same_addresses() {
+        let hop = json!({"tag": "hop", "protocol": "freedom",
+            "settings": {"domainStrategy": "UseIPv4"}});
+        let router = router(
+            "entry",
+            vec![through(vless("entry", "server.test"), "hop"), hop],
+        );
+        let platform = Arc::new(Platform::default());
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_resolved_tcp_connector(platform.clone());
+        let tcp = router.select_tcp_outbound().unwrap();
+        let destination = Target::new(
+            RoutingTargetAddr::Domain("example.test".to_owned()),
+            80,
+            RoutingNetwork::Tcp,
+        );
+        let _tcp =
+            open_tcp_stream_with_resolver_and_dialer(&tcp, &destination, &BothFamilies, &dialer)
+                .await
+                .unwrap();
+        let (primary, chained) = router
+            .select_udp_outbound_for_session(None, &udp_target())
+            .unwrap()
+            .into_flow(&udp_target(), &BothFamilies, &dialer, None)
+            .await
+            .unwrap();
+        let UdpOutbound::Vless(entry) = primary else {
+            panic!("the entry compiles as VLESS");
+        };
+        let _udp = open_vless_udp_stream_with_resolver_and_dialer(
+            &entry,
+            &udp_target(),
+            &BothFamilies,
+            &chained.unwrap(),
+        )
+        .await
+        .unwrap();
+        let candidates = platform.candidates.lock().unwrap().clone();
+        let ipv4 = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 443))];
+        assert_eq!(candidates, [ipv4.clone(), ipv4]);
+    }
+
+    fn native(tag: &str, protocol: &str, port: u16) -> Value {
+        let settings = match protocol {
+            "shadowsocks" => json!({"address": "server.test", "port": port,
+                "method": "2022-blake3-aes-128-gcm", "password": PSK}),
+            _ => json!({"address": "server.test", "port": port}),
+        };
+        through(
+            json!({"tag": tag, "protocol": protocol, "settings": settings}),
+            "hop",
+        )
+    }
+
+    /// A freedom or an HTTP hop cannot carry Shadowsocks' or SOCKS'
+    /// datagrams: the flow is refused by name as it opens, before any lookup
+    /// or socket.
+    #[tokio::test]
+    async fn native_udp_through_a_freedom_or_http_hop_is_refused_by_name() {
+        let platform = Arc::new(Platform::default());
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_socket_protector(Arc::new(NoSocket))
+            .with_resolved_tcp_connector(platform.clone());
+        for (hop, message) in [
+            (
+                json!({"tag": "hop", "protocol": "freedom",
+                    "settings": {"redirect": "redirect.test:8080"}}),
+                "outbound chaining does not support UDP through a freedom hop",
+            ),
+            (
+                json!({"tag": "hop", "protocol": "http",
+                    "settings": {"address": "proxy.test", "port": 8080}}),
+                "outbound chaining does not support UDP through an HTTP hop",
+            ),
+        ] {
+            for protocol in ["shadowsocks", "socks"] {
+                let router = router("entry", vec![native("entry", protocol, 443), hop.clone()]);
+                let Err(error) = router
+                    .select_udp_outbound_for_session(None, &udp_target())
+                    .unwrap()
+                    .into_flow(&udp_target(), &IpOnly, &dialer, None)
+                    .await
+                else {
+                    panic!("{protocol}: datagrams opened through {hop}");
+                };
+                assert_eq!(error.to_string(), message, "{protocol} via {hop}");
+            }
+        }
+        assert!(platform.dials.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_udp_recurses_through_unsupported_native_hops_before_lookup() {
+        let platform = Arc::new(Platform::default());
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_socket_protector(Arc::new(NoSocket))
+            .with_resolved_tcp_connector(platform.clone());
+        let last = json!({"tag": "last", "protocol": "http",
+            "settings": {"address": "proxy.test", "port": 8080}});
+        let mut middle_with_mux = through(native("hop", "shadowsocks", 8388), "last");
+        middle_with_mux["mux"] = json!({
+            "enabled": true, "concurrency": 4, "xudpConcurrency": 4, "xudpProxyUDP443": "skip"
+        });
+        for (entry, middle) in [
+            ("shadowsocks", middle_with_mux),
+            ("shadowsocks", through(native("hop", "socks", 1080), "last")),
+            ("socks", through(native("hop", "shadowsocks", 8388), "last")),
+            ("socks", through(native("hop", "socks", 1080), "last")),
+        ] {
+            let router = router(
+                "entry",
+                vec![native("entry", entry, 443), middle, last.clone()],
+            );
+            let Err(error) = router
+                .select_udp_outbound_for_session(None, &udp_target())
+                .unwrap()
+                .into_flow(&udp_target(), &IpOnly, &dialer, None)
+                .await
+            else {
+                panic!("{entry}: native datagrams opened through a nested HTTP hop");
+            };
+            assert_eq!(
+                error.to_string(),
+                "outbound chaining does not support UDP through an HTTP hop"
+            );
+        }
+        assert!(platform.dials.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_mux_policy_is_preserved_in_udp_chain_preflight() {
+        let platform = Arc::new(Platform::default());
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_socket_protector(Arc::new(NoSocket))
+            .with_resolved_tcp_connector(platform.clone());
+        for (port, policy) in [(53, "skip"), (443, "allow"), (443, "skip"), (443, "reject")] {
+            let address = match (port, policy) {
+                (443, "skip" | "reject") => "proxy.test",
+                _ => "127.0.0.1",
+            };
+            let hop = json!({"tag": "hop", "protocol": "http",
+                "settings": {"address": address, "port": 8080}});
+            let mut entry = native("entry", "shadowsocks", 8388);
+            entry["mux"] = json!({
+                "enabled": true, "concurrency": 4, "xudpConcurrency": 4, "xudpProxyUDP443": policy
+            });
+            let router = router("entry", vec![entry, hop]);
+            let mut target = udp_target();
+            target.port = port;
+            let flow = router
+                .select_udp_outbound_for_session(None, &target)
+                .unwrap()
+                .into_flow(&target, &IpOnly, &dialer, None)
+                .await;
+            match (port, policy) {
+                (443, "skip") => {
+                    let Err(error) = flow else {
+                        panic!("native Shadowsocks UDP/443 was allowed through an HTTP hop");
+                    };
+                    assert_eq!(
+                        error.to_string(),
+                        "outbound chaining does not support UDP through an HTTP hop"
+                    );
+                }
+                (443, "reject") => {
+                    let Err(CoreError::Io(error)) = flow else {
+                        panic!("expected the Mux policy to reject UDP/443");
+                    };
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                    assert_eq!(error.to_string(), "Mux policy rejects UDP/443");
+                }
+                _ => {
+                    let (primary, chained) = flow.unwrap();
+                    assert!(matches!(primary, UdpOutbound::Shadowsocks2022(_)));
+                    assert!(chained.is_some());
+                }
+            }
+        }
+        assert!(platform.dials.lock().unwrap().is_empty());
+    }
+
+    /// Shadowsocks' datagrams to its server ride a VLESS hop's UDP: the hop's
+    /// request names the server, by a name nothing here looks up, and each
+    /// Shadowsocks packet follows whole in the hop's framing.
+    #[tokio::test]
+    async fn shadowsocks_datagrams_ride_the_hops_udp() {
+        let router = router(
+            "entry",
+            vec![
+                native("entry", "shadowsocks", 443),
+                vless("hop", "127.0.0.1"),
+            ],
+        );
+        let platform = Arc::new(Platform::default());
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_socket_protector(Arc::new(NoSocket))
+            .with_resolved_tcp_connector(platform.clone());
+        let (primary, chained) = router
+            .select_udp_outbound_for_session(None, &udp_target())
+            .unwrap()
+            .into_flow(&udp_target(), &IpOnly, &dialer, None)
+            .await
+            .unwrap();
+        let session = datagram::open(
+            &primary,
+            &udp_target(),
+            &IpOnly,
+            &IpOnly,
+            &chained.unwrap(),
+            [0; 8],
+        )
+        .await
+        .unwrap();
+        // Larger than Xray-core's 8192-byte cut, and still under what the
+        // Shadowsocks peer takes: carried whole.
+        let payload = vec![0x5a; 8000];
+        assert!(session.max_payload(&udp_target()) >= payload.len());
+        session.send(&udp_target(), &payload).await.unwrap();
+
+        let server = Target::new(
+            RoutingTargetAddr::Domain("server.test".to_owned()),
+            443,
+            RoutingNetwork::Udp,
+        );
+        assert_eq!(
+            *platform.dials.lock().unwrap(),
+            [Target::new(
+                RoutingTargetAddr::Ip(Ipv4Addr::LOCALHOST.into()),
+                443,
+                RoutingNetwork::Tcp
+            )]
+        );
+        let mut peer = platform.peers.lock().unwrap().pop().unwrap();
+        let header = encode_request_header(&VlessRequest {
+            user_id: uuid::Uuid::parse_str(ID).unwrap(),
+            command: VlessCommand::Udp,
+            target: server,
+            flow: None,
+        })
+        .unwrap();
+        let mut received = vec![0; header.len() + 2];
+        peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(received[..header.len()], header);
+        let len = usize::from(u16::from_be_bytes([
+            received[header.len()],
+            received[header.len() + 1],
+        ]));
+        assert!(
+            len > payload.len(),
+            "the packet carries the payload whole: {len}"
+        );
+        let mut packet = vec![0; len];
+        peer.read_exact(&mut packet).await.unwrap();
+    }
+
+    /// A VLESS hop with Vision applies the rule its own UDP applies: a server
+    /// on port 443 is refused, any other port rides XUDP.
+    #[tokio::test]
+    async fn a_vision_hop_refuses_an_outer_server_on_port_443() {
+        let mut hop = vless("hop", "127.0.0.1");
+        hop["settings"]["flow"] = "xtls-rprx-vision".into();
+        hop["streamSettings"] =
+            json!({"security": "tls", "tlsSettings": {"serverName": "hop.test"}});
+        for (port, refused) in [(443, true), (8443, false)] {
+            let router = router(
+                "entry",
+                vec![native("entry", "shadowsocks", port), hop.clone()],
+            );
+            let platform = Arc::new(Platform::default());
+            let dialer = TransportDialer::system()
+                .unwrap()
+                .with_socket_protector(Arc::new(NoSocket))
+                .with_resolved_tcp_connector(platform.clone());
+            let (primary, chained) = router
+                .select_udp_outbound_for_session(None, &udp_target())
+                .unwrap()
+                .into_flow(&udp_target(), &IpOnly, &dialer, None)
+                .await
+                .unwrap();
+            let chained = chained.unwrap();
+            let opened = tokio::time::timeout(
+                Duration::from_millis(500),
+                datagram::open(&primary, &udp_target(), &IpOnly, &IpOnly, &chained, [0; 8]),
+            )
+            .await;
+            match opened {
+                Ok(Err(error)) if refused => {
+                    assert_eq!(error.to_string(), "XTLS rejected UDP/443 traffic");
+                    assert!(platform.dials.lock().unwrap().is_empty());
+                }
+                // Not refused: the hop dials, then waits on its TLS handshake.
+                _ if !refused => assert_eq!(platform.dials.lock().unwrap().len(), 1, "{port}"),
+                other => panic!("{port}: {:?}", other.map(|result| result.err())),
+            }
+        }
+    }
+
+    /// Shadowsocks through a Shadowsocks hop through a VLESS hop: the inner
+    /// hop's datagrams ride the outer hop's UDP in turn, and only the VLESS
+    /// hop's connection reaches the platform.
+    #[tokio::test]
+    async fn native_udp_recurses_through_native_hops() {
+        let mut middle = native("hop", "shadowsocks", 8388);
+        middle["streamSettings"]["sockopt"] = json!({"dialerProxy": "last"});
+        let router = router(
+            "entry",
+            vec![
+                native("entry", "shadowsocks", 443),
+                middle,
+                vless("last", "127.0.0.1"),
+            ],
+        );
+        let platform = Arc::new(Platform::default());
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_socket_protector(Arc::new(NoSocket))
+            .with_resolved_tcp_connector(platform.clone());
+        let (primary, chained) = router
+            .select_udp_outbound_for_session(None, &udp_target())
+            .unwrap()
+            .into_flow(&udp_target(), &IpOnly, &dialer, None)
+            .await
+            .unwrap();
+        let session = datagram::open(
+            &primary,
+            &udp_target(),
+            &IpOnly,
+            &IpOnly,
+            &chained.unwrap(),
+            [0; 8],
+        )
+        .await
+        .unwrap();
+        session
+            .send(&udp_target(), b"through two hops")
+            .await
+            .unwrap();
+        assert_eq!(
+            *platform.dials.lock().unwrap(),
+            [Target::new(
+                RoutingTargetAddr::Ip(Ipv4Addr::LOCALHOST.into()),
+                443,
+                RoutingNetwork::Tcp
+            )]
+        );
+    }
+
+    /// A VLESS reverse session's Shadowsocks UDP through a hop, which could
+    /// not meet the refusal of a freedom the hop's own chain ends on, opens
+    /// nothing: no lookup, no socket, no dial.
+    #[tokio::test]
+    async fn a_reverse_native_udp_flow_through_a_hop_fails_closed() {
+        let router = router(
+            "entry",
+            vec![
+                native("entry", "shadowsocks", 443),
+                through(vless("hop", "127.0.0.1"), "link"),
+                json!({"tag": "link", "protocol": "freedom",
+                    "settings": {"redirect": "redirect.test:8080"}}),
+            ],
+        );
+        let platform = Arc::new(Platform::default());
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_socket_protector(Arc::new(NoSocket))
+            .with_resolved_tcp_connector(platform.clone());
+        let Err(error) = router
+            .select_udp_outbound_for_session(None, &udp_target())
+            .unwrap()
+            .for_reverse(&udp_target())
+            .into_flow(&udp_target(), &IpOnly, &dialer, None)
+            .await
+        else {
+            panic!("a reverse session's datagrams opened through the hop");
+        };
+        assert_eq!(
+            error.to_string(),
+            "outbound chaining does not support UDP of a reverse session through a hop"
+        );
+        assert!(platform.dials.lock().unwrap().is_empty());
     }
 }

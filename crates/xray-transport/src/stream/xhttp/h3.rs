@@ -657,13 +657,22 @@ impl fmt::Debug for H3Client {
     }
 }
 
+/// A carrier follower belongs to the pending dial and then to the live client.
+struct CarrierFollower(JoinHandle<()>);
+
+impl Drop for CarrierFollower {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct H3ConnectionDriver {
     endpoint: Endpoint,
     connection: quinn::Connection,
     send_window: XhttpSendWindow,
     receive_window: XhttpReceiveWindow,
     task: JoinHandle<h3::error::ConnectionError>,
-    hop: Option<JoinHandle<()>>,
+    _hop: Option<CarrierFollower>,
 }
 
 impl H3ConnectionDriver {
@@ -682,36 +691,48 @@ impl H3ConnectionDriver {
 
 /// Bytes a QUIC connection may hold written but not yet acknowledged. quinn's
 /// default is 10 MB per connection; with one connection per XHTTP H3 request,
-/// a slow uplink made that 10 MB of memory per upload.
+/// a slow uplink made that 10 MB of memory per upload. The transport config
+/// starts every connection here; Hysteria then sets [`QUIC_SEND_WINDOW_FLOOR`].
 pub(crate) const QUIC_INITIAL_SEND_WINDOW: u64 = 2 * 1024 * 1024;
+/// The send window a Hysteria connection never goes below.
+///
+/// Every written byte stays in quinn's send buffer until it is acknowledged,
+/// so the window is the upload's memory. On a path where twice the
+/// congestion window is smaller, as on a loopback or a slow uplink, the
+/// window stays at this floor, and a 2 MiB floor held 2 MiB per uploading
+/// connection that such a path could not use. A Hysteria upload costs the
+/// same instructions per byte at 1 MiB as at 2 MiB; at 512 KiB it measured
+/// 1.2% more and a slower start behind a 100 ms round trip. An XHTTP H3
+/// upload, which writes in pieces of 16 KiB, measured 1.7% more at 1 MiB and
+/// 3.4% more at 512 KiB, so it keeps [`QUIC_INITIAL_SEND_WINDOW`].
+pub(crate) const QUIC_SEND_WINDOW_FLOOR: u64 = 1024 * 1024;
 /// High bandwidth-delay paths may still grow to quinn's former 10 MB.
 pub(crate) const QUIC_MAX_SEND_WINDOW: u64 = 10_000_000;
-/// Uploaded bytes between send-window growth samples.
+/// Uploaded bytes between send-window samples.
 pub(crate) const QUIC_SEND_WINDOW_SAMPLE_BYTES: usize = 1024 * 1024;
 
-/// One connection's send window, grown toward twice its congestion window.
+/// One Hysteria connection's send window: twice its congestion window,
+/// between [`QUIC_SEND_WINDOW_FLOOR`] and [`QUIC_MAX_SEND_WINDOW`].
 #[derive(Debug)]
 pub(crate) struct QuicSendWindow(AtomicU64);
 
 impl QuicSendWindow {
     pub(crate) fn new() -> Self {
-        Self(AtomicU64::new(QUIC_INITIAL_SEND_WINDOW))
+        Self(AtomicU64::new(QUIC_SEND_WINDOW_FLOOR))
     }
 
     /// Called after another sample of uploaded bytes, never from an idle
-    /// timer, so a quiet connection keeps its small window.
-    pub(crate) fn grow(&self, connection: &quinn::Connection) {
-        let current = self.0.load(Ordering::Relaxed);
-        if current == QUIC_MAX_SEND_WINDOW {
-            return;
-        }
+    /// timer: an idle window holds nothing. A sample can lower the window as
+    /// well as raise it, so a path that slowed does not keep queued what its
+    /// faster stretch allowed.
+    pub(crate) fn track(&self, connection: &quinn::Connection) {
         let target = connection
             .stats()
             .path
             .cwnd
             .saturating_mul(2)
-            .clamp(QUIC_INITIAL_SEND_WINDOW, QUIC_MAX_SEND_WINDOW);
-        if target > current {
+            .clamp(QUIC_SEND_WINDOW_FLOOR, QUIC_MAX_SEND_WINDOW);
+        if target != self.0.load(Ordering::Relaxed) {
             connection.set_send_window(target);
             self.0.store(target, Ordering::Relaxed);
         }
@@ -1098,9 +1119,6 @@ impl Drop for H3ConnectionDriver {
         self.connection.close(code, b"XHTTP H3 client dropped");
         self.endpoint.close(code, b"XHTTP H3 client dropped");
         self.task.abort();
-        if let Some(hop) = &self.hop {
-            hop.abort();
-        }
     }
 }
 
@@ -1246,7 +1264,8 @@ pub async fn connect_h3(config: H3ConnectConfig) -> Result<H3Client, H3Error> {
         wire_peer,
         CarrierSocket::Streams,
         network_changes.as_ref(),
-    );
+    )
+    .map(CarrierFollower);
     // quic-go's http3 client, which Xray's XHTTP H3 dial uses, opens its
     // control stream with SETTINGS_MAX_FIELD_SECTION_SIZE = 10 MiB alone
     // (`http3/client.go`, `defaultMaxResponseHeaderBytes`); h3 used to
@@ -1266,7 +1285,7 @@ pub async fn connect_h3(config: H3ConnectConfig) -> Result<H3Client, H3Error> {
         send_window,
         receive_window,
         task,
-        hop,
+        _hop: hop,
     });
 
     Ok(H3Client {
@@ -1774,7 +1793,7 @@ fn build_quinn_config(
     let mut transport = TransportConfig::default();
     transport
         .max_idle_timeout(Some(idle_timeout))
-        .keep_alive_interval(config.quic.keep_alive_interval)
+        .keep_alive_interval(quic_keep_alive_interval(&config.quic))
         .stream_receive_window(stream_window)
         .receive_window(connection_window)
         .max_concurrent_bidi_streams(max_incoming)
@@ -1850,6 +1869,18 @@ fn build_quinn_config(
         }));
     }
     Ok((endpoint, client))
+}
+
+/// The keepalive quinn gets: at most half the idle timeout, as quic-go
+/// sets `keepAliveInterval = min(KeepAlivePeriod, idleTimeout/2)`
+/// (`connection.go`, `applyTransportParameters`). quinn takes the interval
+/// as given and adds it to `Instant::now()`, so an unbounded value from
+/// `xmux.hKeepAlivePeriod` (any i64 in XHTTP and XDRIVE) would also overflow
+/// there. quic-go clamps against the idle timeout both peers agreed on; the
+/// local one is the bound known before the handshake.
+fn quic_keep_alive_interval(quic: &H3QuicConfig) -> Option<Duration> {
+    quic.keep_alive_interval
+        .map(|interval| interval.min(quic.max_idle_timeout / 2))
 }
 
 fn quinn_varint(name: &'static str, value: u64) -> Result<VarInt, H3Error> {
@@ -2877,5 +2908,65 @@ mod candidate_scheduler_tests {
             .expect("fallback candidate");
         assert_eq!(selected, second);
         assert_eq!(*lock_unpoisoned(&starts), vec![first, second]);
+    }
+}
+
+#[cfg(test)]
+mod keep_alive_tests {
+    use super::*;
+
+    fn transport_keep_alive(keep_alive: Option<Duration>, idle: Duration) -> String {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("ring supports TLS 1.3")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let config = H3ConnectConfig {
+            remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+            server_name: "example.test".to_owned(),
+            tls_config: Arc::new(tls),
+            socket_protector: None,
+            quic: H3QuicConfig {
+                keep_alive_interval: keep_alive,
+                max_idle_timeout: idle,
+                congestion: H3Congestion::Reno,
+                ..H3QuicConfig::default()
+            },
+            realm: None,
+            network_changes: None,
+        };
+        let (_, client) = build_quinn_config(&config, None, 0, None).expect("quinn config");
+        let debug = format!("{client:?}");
+        let start = debug
+            .find("keep_alive_interval: ")
+            .expect("keepalive in Debug");
+        debug[start..]
+            .split(',')
+            .next()
+            .expect("keepalive field")
+            .to_owned()
+    }
+
+    #[test]
+    fn keepalive_is_capped_at_half_the_idle_timeout_like_quic_go() {
+        let idle = Duration::from_secs(300);
+        assert_eq!(
+            transport_keep_alive(Some(Duration::from_secs(7)), idle),
+            "keep_alive_interval: Some(7s)"
+        );
+        assert_eq!(
+            transport_keep_alive(Some(Duration::from_secs(200)), idle),
+            "keep_alive_interval: Some(150s)"
+        );
+        // `hKeepAlivePeriod: 9223372036854775807` reaches the dial as this.
+        assert_eq!(
+            transport_keep_alive(Some(Duration::from_secs(i64::MAX as u64)), idle),
+            "keep_alive_interval: Some(150s)"
+        );
+        assert_eq!(
+            transport_keep_alive(None, idle),
+            "keep_alive_interval: None"
+        );
     }
 }

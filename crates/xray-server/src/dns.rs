@@ -37,6 +37,8 @@ fn map_transport(t: xray_config::DnsServerTransport) -> NameServerTransport {
         xray_config::DnsServerTransport::TlsRouted => NameServerTransport::TlsRouted,
         xray_config::DnsServerTransport::HttpsRouted => NameServerTransport::HttpsRouted,
         xray_config::DnsServerTransport::HttpsLocal => NameServerTransport::HttpsLocal,
+        xray_config::DnsServerTransport::H2cRouted => NameServerTransport::H2cRouted,
+        xray_config::DnsServerTransport::H2cLocal => NameServerTransport::H2cLocal,
         xray_config::DnsServerTransport::QuicLocal => NameServerTransport::QuicLocal,
         xray_config::DnsServerTransport::System => NameServerTransport::System,
     }

@@ -72,6 +72,96 @@ fn parses_reality_mldsa65_verify_key() {
     assert_eq!(reality.mldsa65_verify.as_deref(), Some(&[0x5a; 1952][..]));
 }
 
+fn reality_settings_of(raw: &str) -> xray_config::RealitySettings {
+    let parsed = parse_xray_json(raw).expect("config should parse");
+    let StreamSecurity::Reality(reality) = &parsed.config.outbounds[0].stream.security else {
+        panic!("expected reality security");
+    };
+    reality.clone()
+}
+
+#[test]
+fn reality_password_carries_the_public_key_like_xray_core() {
+    let password = base64url_no_padding(&[7; 32]);
+    let raw = vless_raw_with_reality_settings(&format!(
+        r#""serverName": "server.example", "fingerprint": "chrome",
+           "password": "{password}", "shortId": "02030405""#
+    ));
+    assert_eq!(reality_settings_of(&raw).public_key, [7; 32]);
+}
+
+#[test]
+fn reality_password_wins_over_public_key_and_empty_password_falls_back() {
+    let password = base64url_no_padding(&[7; 32]);
+    let raw = vless_raw_with_reality_settings(&format!(
+        r#""serverName": "server.example", "fingerprint": "chrome",
+           "password": "{password}", "publicKey": "{}", "shortId": """#,
+        valid_public_key()
+    ));
+    assert_eq!(reality_settings_of(&raw).public_key, [7; 32]);
+
+    let raw = vless_raw_with_reality_settings(&format!(
+        r#""serverName": "server.example", "fingerprint": "chrome",
+           "password": "", "publicKey": "{}", "shortId": """#,
+        valid_public_key()
+    ));
+    assert_eq!(reality_settings_of(&raw).public_key, [1; 32]);
+}
+
+#[test]
+fn rejects_invalid_reality_password_with_its_own_path() {
+    let raw = vless_raw_with_reality_settings(&format!(
+        r#""serverName": "server.example", "fingerprint": "chrome",
+           "password": "AQE", "publicKey": "{}", "shortId": """#,
+        valid_public_key()
+    ));
+    assert_parse_error_path(
+        &raw,
+        "$.outbounds[0].streamSettings.realitySettings.password",
+    );
+}
+
+#[test]
+fn rejects_reality_without_password_or_public_key() {
+    let raw = vless_raw_with_reality_settings(
+        r#""serverName": "server.example", "fingerprint": "chrome", "password": "", "shortId": """#,
+    );
+    assert_parse_error_path(
+        &raw,
+        "$.outbounds[0].streamSettings.realitySettings.publicKey",
+    );
+}
+
+#[test]
+fn reality_absent_or_null_short_id_is_the_empty_one_like_xray_core() {
+    for short_id in ["", r#", "shortId": null"#, r#", "shortId": """#] {
+        let raw = vless_raw_with_reality_settings(&format!(
+            r#""serverName": "server.example", "fingerprint": "chrome",
+               "publicKey": "{}"{short_id}"#,
+            valid_public_key()
+        ));
+        assert!(
+            reality_settings_of(&raw).short_id.as_slice().is_empty(),
+            "{short_id}"
+        );
+    }
+}
+
+#[test]
+fn rejects_non_string_or_oversized_reality_short_id() {
+    for short_id in ["1", r#""010203040506070809""#, r#""0g""#] {
+        let raw = vless_raw_with_reality_settings(&format!(
+            r#""serverName": "server.example", "fingerprint": "chrome",
+               "publicKey": "{}", "shortId": {short_id}"#,
+            valid_public_key()
+        ));
+        assert_parse_error_path(
+            &raw,
+            "$.outbounds[0].streamSettings.realitySettings.shortId",
+        );
+    }
+}
+
 #[test]
 fn rejects_invalid_reality_mldsa65_verify_length_with_path() {
     let mldsa65_verify = base64url_no_padding(&[0x5a; 1951]);
@@ -260,6 +350,65 @@ fn parses_tun_inbound_without_port_as_packet_boundary_inbound() {
 
     assert_eq!(parsed.config.inbounds[0].port, 0);
     assert!(parsed.diagnostics.is_empty());
+}
+
+fn socks_inbound_with_port(port: &str) -> String {
+    format!(
+        r#"{{
+        "inbounds": [{{ "tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1", "port": {port} }}],
+        "outbounds": [{{ "tag": "direct", "protocol": "freedom" }}]
+    }}"#
+    )
+}
+
+/// Xray-core's inbound `port` is a `PortList`: a numeric string such as
+/// `"1080"` names that port, trimmed, as a number does.
+#[test]
+fn inbound_port_takes_a_numeric_string_like_xray_core() {
+    for (port, expected) in [
+        (r#""1080""#, 1080),
+        (r#"" 1080 ""#, 1080),
+        (r#""1080,""#, 1080),
+        (r#""65535""#, 65535),
+        ("1080", 1080),
+    ] {
+        let parsed = parse_xray_json(&socks_inbound_with_port(port))
+            .unwrap_or_else(|error| panic!("{port}: {error:?}"));
+        assert_eq!(parsed.config.inbounds[0].port, expected, "{port}");
+    }
+}
+
+/// One inbound listens on one port here: lists, ranges and `env:` stay
+/// refused, as does a string Go would not read as a port.
+#[test]
+fn rejects_inbound_port_lists_ranges_env_and_malformed_strings() {
+    for (port, message) in [
+        (r#""1080,1081""#, "port lists are unsupported"),
+        (r#""1080-1090""#, "ranges"),
+        (r#""env:PORT""#, "ranges"),
+        (r#""""#, "port lists are unsupported"),
+        (r#""65536""#, "invalid inbound port"),
+        (r#""01080""#, "invalid inbound port"),
+        (r#""+1080""#, "invalid inbound port"),
+        (r#""1080.0""#, "invalid inbound port"),
+    ] {
+        let error = parse_xray_json(&socks_inbound_with_port(port)).unwrap_err();
+        let diagnostic = error
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+            .unwrap();
+        assert_eq!(
+            diagnostic.path.as_deref(),
+            Some("$.inbounds[0].port"),
+            "{port}"
+        );
+        assert!(
+            diagnostic.message.contains(message),
+            "{port}: {}",
+            diagnostic.message
+        );
+    }
 }
 
 #[test]
@@ -1269,9 +1418,40 @@ fn parses_ip_on_demand_routing_domain_strategy() {
     );
 }
 
+/// Xray-core's `getDomainStrategy` lowercases the name and reads anything
+/// unknown as AsIs; the parser warns about the unknown one.
 #[test]
-fn rejects_unknown_routing_domain_strategy_with_path() {
-    let raw = raw_with_routing(r#""domainStrategy": "IPAlways""#);
+fn routing_domain_strategy_ignores_case_and_reads_unknown_as_as_is() {
+    for (strategy, expected, warns) in [
+        (
+            r#""ipifnonmatch""#,
+            RoutingDomainStrategy::IpIfNonMatch,
+            false,
+        ),
+        (r#""IpOnDemand""#, RoutingDomainStrategy::IpOnDemand, false),
+        (r#""ASIS""#, RoutingDomainStrategy::AsIs, false),
+        (r#""""#, RoutingDomainStrategy::AsIs, false),
+        ("null", RoutingDomainStrategy::AsIs, false),
+        (r#""IPAlways""#, RoutingDomainStrategy::AsIs, true),
+        (r#""UseIPv4""#, RoutingDomainStrategy::AsIs, true),
+    ] {
+        let raw = raw_with_routing(&format!(r#""domainStrategy": {strategy}"#));
+        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{strategy}: {error:?}"));
+        assert_eq!(
+            parsed.config.routing.domain_strategy, expected,
+            "{strategy}"
+        );
+        let warned = parsed.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == DiagnosticSeverity::Warning
+                && diagnostic.path.as_deref() == Some("$.routing.domainStrategy")
+        });
+        assert_eq!(warned, warns, "{strategy}");
+    }
+}
+
+#[test]
+fn rejects_non_string_routing_domain_strategy_with_path() {
+    let raw = raw_with_routing(r#""domainStrategy": 1"#);
 
     assert_parse_error_path(&raw, "$.routing.domainStrategy");
 }
@@ -1980,6 +2160,23 @@ fn parses_xray_routing_balancer_and_balancer_rule_target() {
     );
 }
 
+/// `selector` is Xray-core's `StringList`, so one string is split at commas.
+#[test]
+fn routing_balancer_selector_string_splits_at_commas_like_xray_core() {
+    let balancer = |selector: &str| {
+        let raw = raw_with_routing(&format!(
+            r#""balancers": [{{ "tag": "automatic", "selector": {selector} }}],
+            "rules": [{{ "type": "field", "network": "tcp", "balancerTag": "automatic" }}]"#
+        ));
+        parse_xray_json(&raw).map(|parsed| parsed.config.routing.balancers[0].selectors.clone())
+    };
+    assert_eq!(balancer(r#""pro,dir""#).unwrap(), vec!["pro", "dir"]);
+    assert_eq!(balancer(r#"["pro", "dir"]"#).unwrap(), vec!["pro", "dir"]);
+    for rejected in ["null", "[]", "1", "[1]"] {
+        assert!(balancer(rejected).is_err(), "{rejected}");
+    }
+}
+
 #[test]
 fn routing_balancer_defaults_to_random_and_accepts_empty_prefix() {
     let raw = raw_with_routing(r#""balancers": [{ "tag": "all", "selector": [""] }]"#);
@@ -2547,10 +2744,35 @@ fn rejects_non_string_tls_fingerprint_with_path() {
 }
 
 #[test]
-fn rejects_non_array_tls_alpn_with_path() {
-    let raw = raw_with_tls_settings(r#""serverName": "server.example", "alpn": "h2""#);
+fn tls_alpn_takes_a_comma_separated_string_like_xray_core() {
+    for (alpn, expected) in [
+        (r#""h2,http/1.1""#, vec!["h2", "http/1.1"]),
+        (r#""h2""#, vec!["h2"]),
+        (r#"["h2", "http/1.1"]"#, vec!["h2", "http/1.1"]),
+        ("null", vec![]),
+    ] {
+        let raw = raw_with_tls_settings(&format!(
+            r#""serverName": "server.example", "alpn": {alpn}"#
+        ));
+        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{alpn}: {error:?}"));
+        let StreamSecurity::Tls(tls) = &parsed.config.outbounds[0].stream.security else {
+            panic!("expected tls security");
+        };
+        assert_eq!(tls.alpn, expected, "{alpn}");
+    }
+}
 
-    assert_parse_error_path(&raw, "$.outbounds[0].streamSettings.tlsSettings.alpn");
+#[test]
+fn rejects_non_list_tls_alpn_with_path() {
+    for alpn in ["42", r#"{"h2": true}"#, "true"] {
+        let raw = raw_with_tls_settings(&format!(
+            r#""serverName": "server.example", "alpn": {alpn}"#
+        ));
+        assert_parse_error_path(&raw, "$.outbounds[0].streamSettings.tlsSettings.alpn");
+    }
+    // `fromMitm` stays refused inside a string list too.
+    let raw = raw_with_tls_settings(r#""serverName": "server.example", "alpn": "h2,fromMitm""#);
+    assert_parse_error_path(&raw, "$.outbounds[0].streamSettings.tlsSettings.alpn[1]");
 }
 
 #[test]
@@ -3232,7 +3454,7 @@ fn parses_dns_over_https_urls_with_path_query_and_port_443_default() {
           "https://resolver.example/dns-query",
           "HTTPS+LOCAL://192.0.2.53:8443/custom?profile=mobile",
           "https://[2001:db8::53]",
-          "https://resolver.example?dns=wire"
+          "https://resolver.example?upstream=https://backup.example/dns-query"
         "#,
     );
 
@@ -3281,10 +3503,48 @@ fn parses_dns_over_https_urls_with_path_query_and_port_443_default() {
                     domain: "resolver.example".to_owned(),
                     port: 443,
                 },
-                Some("/?dns=wire".to_owned()),
+                Some("/?upstream=https://backup.example/dns-query".to_owned()),
             ),
         ]
     );
+}
+
+#[test]
+fn dns_h2c_urls_keep_dispatch_port_path_and_policy() {
+    let raw = raw_with_dns_servers(
+        r#"
+        "h2c://resolver.example",
+        "H2C+LOCAL://[2001:db8::53]:8080/dns-query?x=3",
+        {"address":"h2c://192.0.2.53:8053/custom", "tag":"clear", "port":5353},
+        {"address":"h2c+local://resolver.example?x=1", "port":5353}
+    "#,
+    );
+    let parsed = parse_xray_json(&raw).unwrap();
+    let servers = &parsed.config.dns.servers;
+    let domain = DnsServerEndpoint::Domain {
+        domain: "resolver.example".into(),
+        port: 443,
+    };
+    assert_eq!(servers.len(), 4);
+    for (server, (transport, endpoint, path)) in servers.iter().zip([
+        (DnsServerTransport::H2cRouted, domain.clone(), "/"),
+        (
+            DnsServerTransport::H2cLocal,
+            DnsServerEndpoint::Ip("[2001:db8::53]:8080".parse().unwrap()),
+            "/dns-query?x=3",
+        ),
+        (
+            DnsServerTransport::H2cRouted,
+            DnsServerEndpoint::Ip("192.0.2.53:8053".parse().unwrap()),
+            "/custom",
+        ),
+        (DnsServerTransport::H2cLocal, domain, "/?x=1"),
+    ]) {
+        assert_eq!(server.transport(), transport);
+        assert_eq!(server.endpoint(), endpoint);
+        assert_eq!(server.https_path(), Some(path));
+    }
+    assert!(matches!(&servers[2], DnsServerConfig::Policy(policy) if policy.tag=="clear"));
 }
 
 #[test]
@@ -3292,6 +3552,12 @@ fn rejects_malformed_dns_over_https_urls() {
     for address in [
         "https:/resolver.example/dns-query",
         "https://user@resolver.example/dns-query",
+        "h2c:/resolver.example",
+        "h2c://user@resolver.example/dns-query",
+        "h2c://resolver.example:0/dns-query",
+        "h2c+local://resolver.example/dns-query#fragment",
+        "h2c+local://[::ffff:198.18.0.2]/dns-query",
+        "h2c://2001:db8::1/dns",
         "https://resolver.example:0/dns-query",
         "https://resolver.example:65536/dns-query",
         "https://2001:db8::53/dns-query",
@@ -3327,7 +3593,7 @@ fn accepts_hostless_dns_over_https_url_like_xray() {
 fn dns_over_https_object_ignores_sibling_port_and_keeps_policy_fields() {
     let raw = raw_with_dns_servers(
         r#"{
-          "address": "https://resolver.example:8443/dns-query",
+          "address": "https://resolver.example:8443/dns-query?upstream=https://backup.example",
           "port": 5353,
           "domains": ["full:internal.example"],
           "tag": "dns-doh",
@@ -3347,7 +3613,10 @@ fn dns_over_https_object_ignores_sibling_port_and_keeps_policy_fields() {
             port: 8443,
         }
     );
-    assert_eq!(server.https_path.as_deref(), Some("/dns-query"));
+    assert_eq!(
+        server.https_path.as_deref(),
+        Some("/dns-query?upstream=https://backup.example")
+    );
     assert!(server.domains.matches("internal.example"));
     assert_eq!(server.tag, "dns-doh");
     assert!(server.skip_fallback);
@@ -3478,6 +3747,52 @@ fn classic_dns_shorthands_report_classic_transport() {
         .servers
         .iter()
         .all(|server| server.transport() == DnsServerTransport::Classic));
+}
+
+#[test]
+fn other_dns_server_url_schemes_keep_mains_classic_fallback() {
+    for address in ["udp://192.0.2.53:5353", "OTHER://resolver.example:5353"] {
+        // A string reads as a classic server, as in Xray-core, where it
+        // fails at run time: no load error that would refuse the profile.
+        let raw = raw_with_dns_servers(&format!(r#""{address}""#));
+        let parsed = parse_xray_json(&raw).unwrap_or_else(|error| panic!("{address}: {error:?}"));
+        let servers = &parsed.config.dns.servers;
+        assert_eq!(servers.len(), 1, "{address}");
+        assert_eq!(
+            servers[0].transport(),
+            DnsServerTransport::Classic,
+            "{address}"
+        );
+
+        // An object address keeps main's own error for any scheme.
+        let raw = raw_with_dns_servers(&format!(r#"{{ "address": "{address}", "port": 5353 }}"#));
+        let error = parse_xray_json(&raw).unwrap_err();
+        let diagnostic = error
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+            .unwrap();
+        assert_eq!(diagnostic.path.as_deref(), Some("$.dns.servers[0].address"));
+        assert_eq!(
+            diagnostic.message,
+            "object dns server address must not include a port or unsupported URL scheme"
+        );
+    }
+    for (address, transport) in [
+        (
+            "h2c://resolver.example/dns-query",
+            DnsServerTransport::H2cRouted,
+        ),
+        ("H2C+LOCAL://192.0.2.53:8080", DnsServerTransport::H2cLocal),
+    ] {
+        let raw = raw_with_dns_servers(&format!(r#""{address}""#));
+        let parsed = parse_xray_json(&raw).unwrap();
+        assert_eq!(
+            parsed.config.dns.servers[0].transport(),
+            transport,
+            "{address}"
+        );
+    }
 }
 
 #[test]
@@ -8233,5 +8548,80 @@ fn socks_accounts_reject_what_the_parser_refuses() {
         (r#""udp": "yes""#, format!("{base}.udp")),
     ] {
         assert_parse_error_path(&raw_with_socks_settings(settings), &path);
+    }
+}
+
+/// Xray-core runs REALITY over whatever a `dialerProxy` returns, and a
+/// REALITY outbound can carry another: both positions parse, as does a
+/// three-hop chain with REALITY in the middle and the legacy form.
+#[test]
+fn reality_parses_on_either_end_of_a_dialer_proxy_chain() {
+    let reality = serde_json::json!({"network": "tcp", "security": "reality",
+        "realitySettings": {"serverName": "example.com", "fingerprint": "chrome",
+            "publicKey": "3jNx5A3WTFKhvCj3IPljaxbcBjCxhH2dVCNobKv_X1c", "shortId": "1c5694e878"}});
+    let vless = |tag: &str, address: &str, stream: serde_json::Value| {
+        serde_json::json!({"tag": tag, "protocol": "vless",
+            "settings": {"vnext": [{"address": address, "port": 443,
+                "users": [{"id": "49c1a053-d257-466d-a900-048ff5173866", "encryption": "none"}]}]},
+            "streamSettings": stream})
+    };
+    let trojan = |tag: &str, stream: serde_json::Value| {
+        serde_json::json!({"tag": tag, "protocol": "trojan",
+            "settings": {"address": "server.test", "port": 443, "password": "secret"},
+            "streamSettings": stream})
+    };
+    let chained = |mut stream: serde_json::Value, next: &str| {
+        stream["sockopt"] = serde_json::json!({"dialerProxy": next});
+        stream
+    };
+    let socks = serde_json::json!({"tag": "exit", "protocol": "socks",
+        "settings": {"address": "127.0.0.1", "port": 1080}});
+    let mut legacy = vless("entry", "server.test", reality.clone());
+    legacy["proxySettings"] = serde_json::json!({"tag": "exit", "transportLayer": true});
+
+    for (label, outbounds, chained_indices) in [
+        (
+            "REALITY has dialerProxy",
+            vec![
+                vless("entry", "server.test", chained(reality.clone(), "exit")),
+                socks.clone(),
+            ],
+            vec![0],
+        ),
+        (
+            "REALITY is the hop",
+            vec![
+                trojan(
+                    "entry",
+                    chained(serde_json::json!({"network": "tcp"}), "exit"),
+                ),
+                vless("exit", "203.0.113.7", reality.clone()),
+            ],
+            vec![0],
+        ),
+        (
+            "REALITY in the middle of three hops",
+            vec![
+                trojan(
+                    "entry",
+                    chained(serde_json::json!({"network": "tcp"}), "middle"),
+                ),
+                vless("middle", "server.test", chained(reality.clone(), "exit")),
+                socks.clone(),
+            ],
+            vec![0, 1],
+        ),
+        ("legacy proxySettings", vec![legacy, socks.clone()], vec![0]),
+    ] {
+        let raw = serde_json::json!({ "outbounds": outbounds });
+        let parsed = parse_xray_json(&raw.to_string())
+            .unwrap_or_else(|error| panic!("{label}: {:?}", error.diagnostics));
+        for (index, outbound) in parsed.config.outbounds.iter().enumerate() {
+            assert_eq!(
+                outbound.proxy_settings.is_some(),
+                chained_indices.contains(&index),
+                "{label}: outbound {index}"
+            );
+        }
     }
 }

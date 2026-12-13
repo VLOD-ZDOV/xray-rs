@@ -2,6 +2,7 @@ mod blackhole;
 mod burst_observatory;
 mod dns;
 mod filter;
+mod forward;
 mod fragment;
 mod freedom;
 use xray_proxy::go_url;
@@ -50,19 +51,20 @@ use crate::model::build_domain_matcher_set;
 use crate::{
     geodata::{default_geodata_dirs, GeodataLoader},
     AddressPortStrategy, CoreConfig, CustomSocketOption, Diagnostic, DnsConfig, DnsFakeIpConfig,
-    DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction,
-    DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint,
-    DnsServerTransport, DomainHostIndex, DomainMatcher, DomainNameMode, DomainStrategy,
-    FreedomOutboundSettings, FreedomRedirect, GrpcSettings, HappyEyeballsSettings,
-    HttpUpgradeSettings, InboundConfig, InboundProtocol, InboundSniffingConfig, IpCidr, Network,
-    ObservatoryConfig, OutboundConfig, OutboundProtocol, OutboundProxySettings, OutboundSettings,
-    PolicyConfig, PolicyLevelConfig, PolicySystemConfig, QuicBbrProfile, QuicCongestion,
-    QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings, RealitySettings, RealityShortId,
-    SniffingDestination, SocketOptions, StreamSecurity, StreamSettings, StreamTransport,
-    TargetAddr, TlsSettings, TproxyMode, WebSocketSettings, XhttpMode, XhttpPaddingMethod,
-    XhttpPaddingPlacement, XhttpPlacement, XhttpRange, XhttpSettings, XhttpUplinkDataPlacement,
-    XhttpXmuxSettings, DEFAULT_OBSERVATORY_PROBE_INTERVAL, DEFAULT_OBSERVATORY_PROBE_URL,
-    MAX_DNS_SERVER_TIMEOUT_MS, MAX_DNS_SERVE_EXPIRED_TTL_SECONDS, OBSERVATORY_PROBE_TIMEOUT,
+    DnsFakeServerConfig, DnsFakeSplitConfig, DnsHostTarget, DnsIpFilter, DnsNameServerConfig,
+    DnsOutboundRule, DnsOutboundRuleAction, DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy,
+    DnsServerConfig, DnsServerEndpoint, DnsServerTransport, DomainHostIndex, DomainMatcher,
+    DomainNameMode, DomainStrategy, FreedomOutboundSettings, FreedomRedirect, GrpcSettings,
+    HappyEyeballsSettings, HttpUpgradeSettings, InboundConfig, InboundProtocol,
+    InboundSniffingConfig, IpCidr, Network, ObservatoryConfig, OutboundConfig, OutboundProtocol,
+    OutboundProxySettings, OutboundSettings, PolicyConfig, PolicyLevelConfig, PolicySystemConfig,
+    QuicBbrProfile, QuicCongestion, QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings,
+    RealitySettings, RealityShortId, SniffingDestination, SocketOptions, StreamSecurity,
+    StreamSettings, StreamTransport, TargetAddr, TlsSettings, TproxyMode, WebSocketSettings,
+    XhttpMode, XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement, XhttpRange,
+    XhttpSettings, XhttpUplinkDataPlacement, XhttpXmuxSettings, DEFAULT_OBSERVATORY_PROBE_INTERVAL,
+    DEFAULT_OBSERVATORY_PROBE_URL, MAX_DNS_SERVER_TIMEOUT_MS, MAX_DNS_SERVE_EXPIRED_TTL_SECONDS,
+    OBSERVATORY_PROBE_TIMEOUT,
 };
 
 const MAX_ROUTING_RULES: usize = 4_096;
@@ -346,9 +348,14 @@ fn parse_xray_json_with_loader_and_limits(
     geodata_loader: GeodataLoader,
     matcher_budget_limits: MatcherBudgetLimits,
 ) -> Result<ParsedConfig, ConfigParseError> {
-    let value = serde_json::from_str::<Value>(raw).map_err(|err| ConfigParseError {
-        diagnostics: vec![Diagnostic::error("$", err.to_string())],
-    })?;
+    // Xray-core strips comments from every local configuration before
+    // decoding it (`infra/conf/serial/loader.go`, `DecodeJSONConfig`).
+    let value =
+        serde_json::from_str::<Value>(&crate::json_comments::strip(raw)).map_err(|err| {
+            ConfigParseError {
+                diagnostics: vec![Diagnostic::error("$", err.to_string())],
+            }
+        })?;
 
     let mut parser = Parser {
         root: &value,
@@ -739,8 +746,12 @@ impl Parser<'_> {
             Some("http") => InboundProtocol::Http(self.parse_http_inbound_settings(inbound, index)),
             Some("tun") => InboundProtocol::Tun,
             // Xray registers `tunnel` as the newer name of `dokodemo-door`.
-            Some("dokodemo-door" | "tunnel") => {
+            // With followRedirect it is Linux TPROXY; without, a forwarder.
+            Some("dokodemo-door" | "tunnel") if Self::dokodemo_follows_redirect(inbound) => {
                 InboundProtocol::Tproxy(self.parse_tproxy(inbound, index)?)
+            }
+            Some("dokodemo-door" | "tunnel") => {
+                InboundProtocol::Forward(self.parse_forward(inbound, index))
             }
             Some(protocol) => {
                 self.error(
@@ -760,8 +771,12 @@ impl Parser<'_> {
         let port = if matches!(&protocol, InboundProtocol::Tun) && inbound.get("port").is_none() {
             0
         } else {
-            self.u16_at(inbound, "port", port_path).unwrap_or(0)
+            self.inbound_port_at(inbound, port_path).unwrap_or(0)
         };
+        let mut protocol = protocol;
+        if let InboundProtocol::Forward(settings) = &mut protocol {
+            self.apply_forward_port_map(inbound, index, port, settings);
+        }
 
         let listen = self
             .string_at(inbound, "listen")
@@ -785,6 +800,21 @@ impl Parser<'_> {
                 self.error(
                     format!("$.inbounds[{index}].listen"),
                     "unauthenticated SOCKS/HTTP inbounds may only listen on loopback; set settings.allowUnauthenticatedLan=true to explicitly permit LAN exposure",
+                );
+            }
+        }
+        if matches!(protocol, InboundProtocol::Forward(_)) && !is_loopback_listener(&listen) {
+            if allow_unauthenticated_lan {
+                if !matches!(listen.as_str(), "0.0.0.0" | "::") {
+                    self.warning(
+                        format!("$.inbounds[{index}].listen"),
+                        "dokodemo-door forwarder is explicitly exposed beyond loopback: anyone who reaches it reaches its destination",
+                    );
+                }
+            } else {
+                self.error(
+                    format!("$.inbounds[{index}].listen"),
+                    "a dokodemo-door forwarder relays anyone who reaches it to its destination, so it may only listen on loopback; set settings.allowUnauthenticatedLan=true to explicitly permit LAN exposure",
                 );
             }
         }
@@ -826,7 +856,7 @@ impl Parser<'_> {
     ) -> bool {
         if !matches!(
             protocol,
-            InboundProtocol::Socks(_) | InboundProtocol::Http(_)
+            InboundProtocol::Socks(_) | InboundProtocol::Http(_) | InboundProtocol::Forward(_)
         ) {
             return false;
         }
@@ -852,7 +882,10 @@ impl Parser<'_> {
         self.reject_unknown_fields(
             inbound,
             &inbound_path,
-            if matches!(protocol, InboundProtocol::Tproxy(_)) {
+            if matches!(
+                protocol,
+                InboundProtocol::Tproxy(_) | InboundProtocol::Forward(_)
+            ) {
                 &surface::TPROXY_INBOUND
             } else {
                 &surface::INBOUND
@@ -867,7 +900,7 @@ impl Parser<'_> {
             InboundProtocol::Socks(_) => self.validate_socks_inbound_settings(settings, index),
             InboundProtocol::Http(_) => self.validate_http_inbound_settings(settings, index),
             InboundProtocol::Tun => self.validate_tun_inbound_settings(settings, index),
-            InboundProtocol::Tproxy(_) => {}
+            InboundProtocol::Tproxy(_) | InboundProtocol::Forward(_) => {}
         }
     }
 
@@ -1101,14 +1134,6 @@ impl Parser<'_> {
         }
         for (index, outbound) in parsed.iter().enumerate() {
             self.validate_tcp_fragment_scope(outbound, index);
-            if outbound.proxy_settings.is_some()
-                && matches!(outbound.stream.security, StreamSecurity::Reality(_))
-            {
-                self.error(
-                    format!("$.outbounds[{index}]"),
-                    "outbound chaining over REALITY is unsupported",
-                );
-            }
             // Xray-core hands the address and port it looks up to the
             // dialerProxy outbound as its destination; a chain here takes
             // the configured server instead.
@@ -2138,6 +2163,43 @@ impl Parser<'_> {
             Ok(port) => Some(port),
             Err(_) => {
                 self.error(path, format!("field `{key}` must fit in u16"));
+                None
+            }
+        }
+    }
+
+    /// An inbound's `port`, Xray-core's `PortList` (`infra/conf/common.go`):
+    /// a number, or a string of comma-separated ports and ranges, each
+    /// trimmed. An inbound listens on one port here, so the string must name
+    /// exactly one, written as Go reads a JSON number into a `uint32`.
+    fn inbound_port_at(&mut self, value: &Value, path: String) -> Option<u16> {
+        let Some(Value::String(text)) = value.get("port") else {
+            return self.u16_at(value, "port", path);
+        };
+        let mut entries = text
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty());
+        let (Some(entry), None) = (entries.next(), entries.next()) else {
+            self.error(
+                path,
+                "inbound port must name exactly one port; port lists are unsupported",
+            );
+            return None;
+        };
+        if entry.contains('-') || entry.contains("env:") {
+            self.error(
+                path,
+                "inbound port ranges and `env:` ports are unsupported; give one port",
+            );
+            return None;
+        }
+        let canonical = entry.bytes().all(|byte| byte.is_ascii_digit())
+            && (entry == "0" || !entry.starts_with('0'));
+        match entry.parse::<u16>() {
+            Ok(port) if canonical => Some(port),
+            _ => {
+                self.error(path, format!("invalid inbound port `{entry}`"));
                 None
             }
         }

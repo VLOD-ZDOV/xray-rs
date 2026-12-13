@@ -4,6 +4,8 @@ mod diagnostic;
 mod geodata;
 mod geodata_cache;
 mod geodata_wire;
+mod json_comments;
+pub use json_comments::strip as strip_json_comments;
 mod model;
 mod parser;
 pub mod profile_import;
@@ -21,40 +23,40 @@ pub use model::{
     compile_dns_domain_matchers, compile_domain_matchers, deciding_final_rule, go_lowercase,
     mux_tcp_concurrency, AddressFamilies, AddressPortRecords, AddressPortStrategy,
     ConfigModelError, ContentAttributes, CoreConfig, CustomSocketOption, DnsConfig,
-    DnsFakeIpConfig, DnsHostTarget, DnsIpFilter, DnsNameServerConfig, DnsOutboundRule,
-    DnsOutboundRuleAction, DnsOutboundSettings, DnsQTypeRange, DnsQueryStrategy, DnsServerConfig,
-    DnsServerEndpoint, DnsServerTransport, DomainHostIndex, DomainMatcher, DomainMatcherSet,
-    DomainNameMode, DomainStrategy, FragmentPackets, FragmentRange, FreedomBlockDelay,
-    FreedomFinalRule, FreedomNoise, FreedomNoiseFamily, FreedomNoisePacket,
-    FreedomOutboundSettings, FreedomRedirect, FreedomRuleAction, FreedomRuleLogLevel, GrpcSettings,
-    HappyEyeballsSettings, HeaderCustomArg, HeaderCustomExpr, HeaderCustomItem, HeaderCustomTcp,
-    HeaderCustomUdp, HttpUpgradeSettings, HysteriaOutboundSettings, HysteriaSettings,
-    InboundConfig, InboundProtocol, InboundSniffingConfig, IpCidr, IpMatcherSet, KcpHeader,
-    KcpMask, KcpSettings, LoopbackOutboundSettings, MuxSettings, MuxUdp443, Network,
-    ObservatoryConfig, OutboundConfig, OutboundProtocol, OutboundProxySettings, OutboundSettings,
-    PolicyConfig, PolicyLevelConfig, PolicySystemConfig, ProxyProtocolVersion, QuicBbrProfile,
-    QuicCongestion, QuicIntervalRange, QuicParamsSettings, QuicUdpHopSettings, RawHttpHeader,
-    RealitySettings, RealityShortId, RegexMatcher, RouteContext, RoutingAttributes,
-    RoutingBalancer, RoutingBalancerStrategy, RoutingConfig, RoutingDomainStrategy,
-    RoutingLeastLoadCost, RoutingLeastLoadSettings, RoutingOrigin, RoutingPortRange, RoutingRule,
-    RoutingRuleTarget, RoutingUsers, Shadowsocks2022OutboundSettings, SniffingDestination,
-    SocketOptions, StreamSecurity, StreamSettings, StreamTransport, SudokuMask, TargetAddr,
-    TcpFragmentSettings, TlsSettings, TproxyMode, TrojanOutboundSettings, VlessOutboundSettings,
-    VlessReverseSettings, VlessUser, VmessOutboundSettings, WebSocketSettings,
-    WireguardOutboundSettings, WireguardPeerSettings, XhttpDownloadSettings, XhttpMode,
-    XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement, XhttpRange, XhttpSettings,
-    XhttpUplinkDataPlacement, XhttpXmuxSettings, DEFAULT_DNS_POLICY_KEY,
+    DnsFakeIpConfig, DnsFakeServerConfig, DnsFakeSplitConfig, DnsHostTarget, DnsIpFilter,
+    DnsNameServerConfig, DnsOutboundRule, DnsOutboundRuleAction, DnsOutboundSettings,
+    DnsQTypeRange, DnsQueryStrategy, DnsServerConfig, DnsServerEndpoint, DnsServerTransport,
+    DomainHostIndex, DomainMatcher, DomainMatcherSet, DomainNameMode, DomainStrategy,
+    FragmentPackets, FragmentRange, FreedomBlockDelay, FreedomFinalRule, FreedomNoise,
+    FreedomNoiseFamily, FreedomNoisePacket, FreedomOutboundSettings, FreedomRedirect,
+    FreedomRuleAction, FreedomRuleLogLevel, GrpcSettings, HappyEyeballsSettings, HeaderCustomArg,
+    HeaderCustomExpr, HeaderCustomItem, HeaderCustomTcp, HeaderCustomUdp, HttpUpgradeSettings,
+    HysteriaOutboundSettings, HysteriaSettings, InboundConfig, InboundProtocol,
+    InboundSniffingConfig, IpCidr, IpMatcherSet, KcpHeader, KcpMask, KcpSettings,
+    LoopbackOutboundSettings, MuxSettings, MuxUdp443, Network, ObservatoryConfig, OutboundConfig,
+    OutboundProtocol, OutboundProxySettings, OutboundSettings, PolicyConfig, PolicyLevelConfig,
+    PolicySystemConfig, ProxyProtocolVersion, QuicBbrProfile, QuicCongestion, QuicIntervalRange,
+    QuicParamsSettings, QuicUdpHopSettings, RawHttpHeader, RealitySettings, RealityShortId,
+    RegexMatcher, RouteContext, RoutingAttributes, RoutingBalancer, RoutingBalancerStrategy,
+    RoutingConfig, RoutingDomainStrategy, RoutingLeastLoadCost, RoutingLeastLoadSettings,
+    RoutingOrigin, RoutingPortRange, RoutingRule, RoutingRuleTarget, RoutingUsers,
+    Shadowsocks2022OutboundSettings, SniffingDestination, SocketOptions, StreamSecurity,
+    StreamSettings, StreamTransport, SudokuMask, TargetAddr, TcpFragmentSettings, TlsSettings,
+    TproxyMode, TrojanOutboundSettings, VlessOutboundSettings, VlessReverseSettings, VlessUser,
+    VmessOutboundSettings, WebSocketSettings, WireguardOutboundSettings, WireguardPeerSettings,
+    XhttpDownloadSettings, XhttpMode, XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement,
+    XhttpRange, XhttpSettings, XhttpUplinkDataPlacement, XhttpXmuxSettings, DEFAULT_DNS_POLICY_KEY,
     DEFAULT_DNS_SERVER_TIMEOUT_MS, DEFAULT_OBSERVATORY_PROBE_INTERVAL,
     DEFAULT_OBSERVATORY_PROBE_URL, LOCAL_OS, MAX_DNS_SERVER_TIMEOUT_MS,
     MAX_DNS_SERVE_EXPIRED_TTL_SECONDS, OBSERVATORY_PROBE_TIMEOUT,
 };
 pub use model::{xdrive_default_xmux, XdriveS3Settings, XdriveService, XdriveSettings};
 pub use model::{
-    BlackholeOutboundSettings, BlackholeResponse, HttpInboundSettings, HttpOutboundSettings,
-    NoiseSegment, RealmIpMode, RealmMask, RealmPortMapping, RealmScheme, RealmStunServer,
-    SalamanderMask, SocksInboundSettings, SocksOutboundSettings, TproxySettings, UdpNoiseItem,
-    UdpNoiseSettings, UdpSudoku, XdnsDomain, XdnsMask, XdnsProtocol, XdnsResolver, XicmpMask,
-    XmcMask, XmcProfile,
+    BlackholeOutboundSettings, BlackholeResponse, ForwardSettings, HttpInboundSettings,
+    HttpOutboundSettings, NoiseSegment, RealmIpMode, RealmMask, RealmPortMapping, RealmScheme,
+    RealmStunServer, SalamanderMask, SocksInboundSettings, SocksOutboundSettings, TproxySettings,
+    UdpNoiseItem, UdpNoiseSettings, UdpSudoku, XdnsDomain, XdnsMask, XdnsProtocol, XdnsResolver,
+    XicmpMask, XmcMask, XmcProfile,
 };
 pub use model::{
     BurstObservatoryConfig, BurstPingConfig, DEFAULT_BURST_OBSERVATORY_DESTINATION,

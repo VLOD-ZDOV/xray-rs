@@ -178,6 +178,7 @@ impl WgOutbound {
                 .collect(),
             addresses: self.addresses.clone(),
             mtu: self.mtu,
+            reserved: (self.reserved != [0; 3]).then_some(self.reserved),
         }
     }
 

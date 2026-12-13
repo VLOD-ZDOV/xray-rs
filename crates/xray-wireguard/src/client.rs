@@ -1,8 +1,11 @@
+use crate::bridge::Bridge;
 use crate::{io as transport, stack};
 use crate::{Config, FlowLimits};
 use bytes::Bytes;
 use std::{
-    fmt, io,
+    fmt,
+    future::Future,
+    io,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
@@ -13,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{mpsc, oneshot, watch, Mutex, Notify, OwnedSemaphorePermit, Semaphore},
 };
 use xray_transport::{SocketProtector, TransportStream};
@@ -27,7 +30,6 @@ pub(crate) const UDP_LIMIT: usize = 512;
 pub(crate) const PACKET_QUEUE: usize = 8;
 pub(crate) const IP_PACKET_QUEUE: usize = 32;
 pub(crate) const COMMAND_QUEUE: usize = 32;
-pub(crate) const STREAM_BUFFER: usize = 64 * 1024;
 pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a TCP flow waits for a place when every one is taken. It ends
 /// well inside the deadlines around an open, the outbound's ten seconds and
@@ -140,6 +142,33 @@ struct RebindRequest {
     pending: AtomicBool,
     wake: Notify,
 }
+
+async fn run_client<F: Future<Output = io::Result<()>>>(
+    stack: stack::Stack,
+    device: impl Future<Output = ()>,
+    stop: &Stop,
+    requests: &RebindRequest,
+    rebind: impl Fn() -> F,
+) {
+    let mut stack_task = Box::pin(stack.run(stop.clone()));
+    tokio::pin!(device);
+    loop {
+        tokio::select! { biased;
+            _ = stop.cancelled() => break,
+            _ = &mut stack_task => break,
+            _ = &mut device => break,
+            // Opening a masked carrier can wait on the network. Keep polling
+            // the same stack and device until the replacement finishes.
+            result = async {
+                requests.wake.notified().await;
+                requests.pending.store(false, Ordering::Release);
+                rebind().await
+            } => if result.is_err() { break; },
+        }
+    }
+    stop.close();
+}
+
 impl Drop for Owner {
     fn drop(&mut self) {
         self.flows.stop.close();
@@ -340,7 +369,7 @@ impl Client {
                 config: config_masks,
                 peer: config.peers[0].endpoint,
             }),
-            reserved,
+            reserved: (reserved != [0; 3]).then_some(reserved).or(config.reserved),
             amnezia: amnezia.filter(|a| a.is_active()),
             cps_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             listen_addr: None,
@@ -390,24 +419,10 @@ impl Client {
         let rebind = Arc::new(RebindRequest::default());
         let rebind_request = rebind.clone();
         tokio::spawn(async move {
-            // Keep both the inner stack and engine alive while replacing sockets.
-            // Notify coalesces repeated path updates instead of queueing work.
-            let mut stack_task = Box::pin(stack.run(task_stop.clone()));
-            loop {
-                tokio::select! { biased;
-                    _ = task_stop.cancelled() => break,
-                    _ = &mut stack_task => break,
-                    _ = device.wait() => break,
-                    _ = rebind_request.wake.notified() => {
-                        rebind_request.pending.store(false, Ordering::Release);
-                        if task_stop.is_closed() || carrier.rebind().await.is_err() {
-                            break;
-                        }
-                    },
-                }
-            }
-            task_stop.close();
-            drop(stack_task);
+            run_client(stack, device.wait(), &task_stop, &rebind_request, || {
+                carrier.rebind()
+            })
+            .await;
             device.stop().await;
             finished.send_replace(true);
         });
@@ -635,7 +650,7 @@ impl Flows {
         let flow = self.flow();
         let guard = FlowGuard(flow.clone());
         let (reply, ready) = oneshot::channel();
-        let (stream, bridge) = tokio::io::duplex(STREAM_BUFFER);
+        let (stream, bridge) = crate::bridge::bridge();
         self.open(
             Command::Tcp {
                 local,
@@ -716,7 +731,7 @@ pub(crate) enum Command {
     Tcp {
         local: IpAddr,
         remote: SocketAddr,
-        bridge: DuplexStream,
+        bridge: Bridge,
         reply: oneshot::Sender<Result<(), Error>>,
         flow: Arc<Flow>,
         permit: OwnedSemaphorePermit,
@@ -737,7 +752,7 @@ pub(crate) enum Command {
 }
 
 pub struct TcpStream {
-    stream: DuplexStream,
+    stream: Bridge,
     _guard: FlowGuard,
 }
 impl AsyncRead for TcpStream {

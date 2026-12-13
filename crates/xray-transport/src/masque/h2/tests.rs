@@ -213,6 +213,40 @@ async fn reading_keeps_the_stream_window_open() {
 }
 
 #[tokio::test]
+async fn warp_replaces_configured_tunnel_headers_on_the_wire() {
+    let mut config = config();
+    config.warp = Some(Vec::new());
+    for name in [
+        "cf-connect-proto",
+        "Cf-Connect-Proto",
+        "PQ-Enabled",
+        "Capsule-Protocol",
+    ] {
+        config.request.headers.push((
+            name.to_owned(),
+            zeroize::Zeroizing::new("override".to_owned()),
+        ));
+    }
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(serve(server, false, 407, Proxy::Echo));
+    let err = timeout(Duration::from_secs(5), dial_h2(client, config))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(err, MasqueError::Status(407)));
+    let headers = server.await.unwrap().unwrap().request.headers;
+    for (name, value) in [
+        ("cf-connect-proto", "cf-connect-ip"),
+        ("pq-enabled", "false"),
+        ("x-custom", "1"),
+    ] {
+        assert_eq!(headers.get_all(name).iter().count(), 1);
+        assert_eq!(headers[name], value);
+    }
+    assert!(!headers.contains_key("capsule-protocol"));
+}
+
+#[tokio::test]
 async fn http2_needs_extended_connect() {
     let (client, server) = tokio::io::duplex(1 << 16);
     tokio::spawn(serve(server, false, 200, Proxy::Echo));
@@ -235,6 +269,54 @@ async fn a_refusal_reports_its_status() {
         .unwrap()
         .unwrap_err();
     assert!(matches!(error, MasqueError::Status(407)), "{error}");
+}
+
+/// A configured field Go's HTTP/2 client sends reaches the proxy byte for
+/// byte, a byte above `0x7f` and a tab included, and one no field can carry
+/// is refused before anything is sent. `http` 1.6.0 refuses non-ASCII in its
+/// string conversions, so this is what holds the request to the byte one.
+#[tokio::test]
+async fn a_field_go_sends_reaches_the_proxy_unchanged() {
+    let with = |value: &str, agent: Option<&str>| {
+        let mut config = config();
+        config.request.headers = std::iter::once(("X-Custom", value))
+            .chain(agent.map(|agent| ("User-Agent", agent)))
+            .map(|(name, value)| (name.to_owned(), zeroize::Zeroizing::new(value.to_owned())))
+            .collect();
+        config
+    };
+
+    let custom = "значение\t(例え)";
+    let agent = "агент/1.0";
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(serve(server, true, 407, Proxy::Echo));
+    let error = timeout(
+        Duration::from_secs(5),
+        dial_h2(client, with(custom, Some(agent))),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(error, MasqueError::Status(407)), "{error}");
+    let request = server.await.unwrap().unwrap().request;
+    assert_eq!(request.headers["x-custom"].as_bytes(), custom.as_bytes());
+    assert_eq!(request.headers["user-agent"].as_bytes(), agent.as_bytes());
+
+    for unsendable in ["a\r\nb", "a\0b", "a\u{7f}b"] {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(serve(server, true, 200, Proxy::Echo));
+        let error = timeout(
+            Duration::from_secs(5),
+            dial_h2(client, with(unsendable, None)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("failed to create request"),
+            "{unsendable:?}: {error}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

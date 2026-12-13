@@ -2,11 +2,12 @@
 //! ahead put back in front.
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::sync::{mpsc, watch};
 use xray_config::InboundSniffingConfig;
 use xray_routing::Target;
@@ -58,17 +59,61 @@ impl QueuedBytes {
 #[derive(Debug)]
 pub(crate) struct QueuedDatagram {
     payload: Bytes,
-    len: usize,
+    len: u32,
+    kind: DatagramKind,
     queued: Arc<QueuedBytes>,
+}
+
+/// What a queued datagram carries. Only a full-cone leg gets the second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DatagramKind {
+    /// A datagram to the flow's own destination.
+    Own,
+    /// A datagram to a destination that joined the leg: its address, as
+    /// [`put_addr`] writes it, the generation it was registered under, and
+    /// then the payload.
+    To,
+}
+
+/// One item of a full-cone leg's queue.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Ingress {
+    Own(Bytes),
+    /// A datagram to the joined destination the app knows by this address,
+    /// registered under this generation.
+    To(SocketAddr, u64, Bytes),
 }
 
 impl QueuedDatagram {
     pub(crate) fn new(payload: Bytes, queued: Arc<QueuedBytes>) -> Self {
-        let len = payload.len();
-        queued.add(len);
+        Self::with_kind(payload, DatagramKind::Own, queued)
+    }
+
+    /// A datagram to `original`, registered under `generation`, on the leg
+    /// whose queue `queued` counts: one copy of `payload` behind the address
+    /// and the generation.
+    pub(crate) fn to(
+        original: SocketAddr,
+        generation: u64,
+        payload: &[u8],
+        queued: Arc<QueuedBytes>,
+    ) -> Self {
+        let mut bytes = BytesMut::with_capacity(joined_datagram_len(original, payload.len()));
+        put_addr(&mut bytes, original);
+        bytes.extend_from_slice(&generation.to_be_bytes());
+        bytes.extend_from_slice(payload);
+        debug_assert_eq!(bytes.len(), joined_datagram_len(original, payload.len()));
+        Self::with_kind(bytes.freeze(), DatagramKind::To, queued)
+    }
+
+    fn with_kind(payload: Bytes, kind: DatagramKind, queued: Arc<QueuedBytes>) -> Self {
+        // A datagram is under 64 KiB.
+        let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        queued.add(len as usize);
         Self {
             payload,
             len,
+            kind,
             queued,
         }
     }
@@ -76,12 +121,72 @@ impl QueuedDatagram {
     pub(crate) fn into_payload(mut self) -> Bytes {
         std::mem::take(&mut self.payload)
     }
+
+    fn into_ingress(mut self) -> Option<Ingress> {
+        let payload = std::mem::take(&mut self.payload);
+        match self.kind {
+            DatagramKind::Own => Some(Ingress::Own(payload)),
+            DatagramKind::To => {
+                let (original, rest) = take_addr(&payload)?;
+                let (generation, rest) = rest.split_first_chunk::<8>()?;
+                let offset = payload.len() - rest.len();
+                Some(Ingress::To(
+                    original,
+                    u64::from_be_bytes(*generation),
+                    payload.slice(offset..),
+                ))
+            }
+        }
+    }
 }
 
 impl Drop for QueuedDatagram {
     fn drop(&mut self) {
-        self.queued.release(self.len);
+        self.queued.release(self.len as usize);
     }
+}
+
+/// Bytes one datagram to a joined destination occupies in the leg's queue:
+/// the address [`put_addr`] writes, the generation, and the payload.
+pub(crate) fn joined_datagram_len(original: SocketAddr, payload_len: usize) -> usize {
+    let address = match original {
+        SocketAddr::V4(_) => 1 + 4 + 2,
+        SocketAddr::V6(_) => 1 + 16 + 2,
+    };
+    address + std::mem::size_of::<u64>() + payload_len
+}
+
+/// Writes `addr` as a family byte, the address and the port.
+fn put_addr(bytes: &mut BytesMut, addr: SocketAddr) {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => {
+            bytes.extend_from_slice(&[4]);
+            bytes.extend_from_slice(&ip.octets());
+        }
+        std::net::IpAddr::V6(ip) => {
+            bytes.extend_from_slice(&[6]);
+            bytes.extend_from_slice(&ip.octets());
+        }
+    }
+    bytes.extend_from_slice(&addr.port().to_be_bytes());
+}
+
+/// Reads an address [`put_addr`] wrote, and what follows it.
+fn take_addr(bytes: &[u8]) -> Option<(SocketAddr, &[u8])> {
+    let (&family, rest) = bytes.split_first()?;
+    let (ip, rest) = match family {
+        4 => {
+            let (ip, rest) = rest.split_first_chunk::<4>()?;
+            (std::net::IpAddr::from(*ip), rest)
+        }
+        6 => {
+            let (ip, rest) = rest.split_first_chunk::<16>()?;
+            (std::net::IpAddr::from(*ip), rest)
+        }
+        _ => return None,
+    };
+    let (port, rest) = rest.split_first_chunk::<2>()?;
+    Some((SocketAddr::new(ip, u16::from_be_bytes(*port)), rest))
 }
 
 #[derive(Debug)]
@@ -91,10 +196,28 @@ enum DatagramQueue {
 }
 
 impl DatagramQueue {
+    /// The next datagram to the flow's own destination; a queue that is
+    /// not a full-cone leg's holds no other.
     async fn recv(&mut self) -> Option<Bytes> {
         match self {
             Self::Plain(rx) => rx.recv().await,
-            Self::Counted(rx) => rx.recv().await.map(QueuedDatagram::into_payload),
+            Self::Counted(rx) => loop {
+                let datagram = rx.recv().await?;
+                if datagram.kind == DatagramKind::Own {
+                    return Some(datagram.into_payload());
+                }
+            },
+        }
+    }
+
+    async fn recv_tagged(&mut self) -> Option<Ingress> {
+        match self {
+            Self::Plain(rx) => rx.recv().await.map(Ingress::Own),
+            Self::Counted(rx) => loop {
+                if let Some(ingress) = rx.recv().await?.into_ingress() {
+                    return Some(ingress);
+                }
+            },
         }
     }
 }
@@ -131,6 +254,38 @@ impl UdpIngress {
         match self.replay.pop_front() {
             Some(datagram) => Some(datagram),
             None => self.rx.recv().await,
+        }
+    }
+
+    /// Takes every datagram already here, in order, without waiting: what a
+    /// flow holds when it joins a full-cone leg.
+    pub(crate) fn drain_ready(&mut self, mut take: impl FnMut(Bytes)) {
+        for datagram in self.replay.drain(..) {
+            take(datagram);
+        }
+        match &mut self.rx {
+            DatagramQueue::Plain(rx) => {
+                while let Ok(datagram) = rx.try_recv() {
+                    take(datagram);
+                }
+            }
+            DatagramQueue::Counted(rx) => {
+                while let Ok(datagram) = rx.try_recv() {
+                    if datagram.kind == DatagramKind::Own {
+                        take(datagram.into_payload());
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`Self::recv`] for a full-cone leg, whose queue also carries the
+    /// datagrams of the destinations that join it. Cancel-safe
+    /// the same way.
+    pub(crate) async fn recv_tagged(&mut self) -> Option<Ingress> {
+        match self.replay.pop_front() {
+            Some(datagram) => Some(Ingress::Own(datagram)),
+            None => self.rx.recv_tagged().await,
         }
     }
 }
@@ -327,5 +482,129 @@ mod tests {
         assert_eq!((first.flow(), first.total()), (0, 5));
         assert_eq!(other.into_payload(), Bytes::from_static(b"other"));
         assert_eq!((second.flow(), total.load(Ordering::Acquire)), (0, 0));
+    }
+
+    /// A full-cone leg waits on its queue beside its session's receive, and
+    /// drops the queue's future whenever the session wins. A wait dropped at
+    /// any point loses no datagram, of its own destination or a joined one,
+    /// and the queue's byte count follows.
+    #[tokio::test]
+    async fn a_cancelled_wait_on_a_leg_queue_loses_nothing() {
+        let total = Arc::new(AtomicUsize::new(0));
+        let queued = Arc::new(QueuedBytes::new(Arc::clone(&total)));
+        let (tx, rx) = mpsc::channel(8);
+        let mut ingress = UdpIngress::from(rx);
+        let joined: SocketAddr = "192.0.2.7:3478".parse().unwrap();
+        const GENERATION: u64 = 9;
+        let sent = [
+            QueuedDatagram::new(Bytes::from_static(b"own"), Arc::clone(&queued)),
+            QueuedDatagram::to(joined, GENERATION, b"joined", Arc::clone(&queued)),
+            QueuedDatagram::new(Bytes::from_static(b"own again"), Arc::clone(&queued)),
+        ];
+        let mut received = Vec::new();
+        for datagram in sent {
+            // Cancelled while it waits on an empty queue ...
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1), ingress.recv_tagged())
+                    .await
+                    .is_err()
+            );
+            tx.try_send(datagram).unwrap();
+            // ... and dropped after a first poll with one queued.
+            let mut wait = std::pin::pin!(ingress.recv_tagged());
+            let first = futures_util::poll!(wait.as_mut());
+            match first {
+                std::task::Poll::Ready(item) => received.push(item.unwrap()),
+                std::task::Poll::Pending => unreachable!("a queued item is ready"),
+            }
+        }
+        assert_eq!(
+            received,
+            vec![
+                Ingress::Own(Bytes::from_static(b"own")),
+                Ingress::To(joined, GENERATION, Bytes::from_static(b"joined")),
+                Ingress::Own(Bytes::from_static(b"own again")),
+            ]
+        );
+        assert_eq!(total.load(Ordering::Acquire), 0);
+        // A wait cancelled while two items are queued, never polled, takes
+        // neither.
+        tx.try_send(QueuedDatagram::new(
+            Bytes::from_static(b"a"),
+            Arc::clone(&queued),
+        ))
+        .unwrap();
+        tx.try_send(QueuedDatagram::to(
+            joined,
+            GENERATION,
+            b"b",
+            Arc::clone(&queued),
+        ))
+        .unwrap();
+        tokio::select! {
+            biased;
+            () = std::future::ready(()) => {}
+            _ = ingress.recv_tagged() => unreachable!("the ready branch goes first"),
+        }
+        assert_eq!(
+            ingress.recv_tagged().await,
+            Some(Ingress::Own(Bytes::from_static(b"a")))
+        );
+        assert_eq!(
+            ingress.recv_tagged().await,
+            Some(Ingress::To(joined, GENERATION, Bytes::from_static(b"b")))
+        );
+    }
+
+    /// The generation travels with the datagram, and the queue counts the
+    /// address and the generation as well as the payload.
+    #[tokio::test]
+    async fn a_joined_datagram_carries_its_generation_and_counts_its_bytes() {
+        let total = Arc::new(AtomicUsize::new(0));
+        let queued = Arc::new(QueuedBytes::new(Arc::clone(&total)));
+        let v4: SocketAddr = "192.0.2.7:3478".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::7]:3478".parse().unwrap();
+        let generation = 0x0102_0304_0506_0708;
+        let v4_len = joined_datagram_len(v4, 6);
+        let v6_len = joined_datagram_len(v6, 1);
+        assert_eq!(v4_len, 7 + 8 + 6);
+        assert_eq!(v6_len, 19 + 8 + 1);
+        let (tx, rx) = mpsc::channel(2);
+        tx.try_send(QueuedDatagram::to(
+            v4,
+            generation,
+            b"joined",
+            Arc::clone(&queued),
+        ))
+        .unwrap();
+        assert_eq!(queued.flow(), v4_len);
+        tx.try_send(QueuedDatagram::to(
+            v6,
+            generation,
+            b"j",
+            Arc::clone(&queued),
+        ))
+        .unwrap();
+        assert_eq!(
+            (queued.flow(), queued.total()),
+            (v4_len + v6_len, v4_len + v6_len)
+        );
+
+        let mut ingress = UdpIngress::from(rx);
+        assert_eq!(
+            ingress.recv_tagged().await,
+            Some(Ingress::To(v4, generation, Bytes::from_static(b"joined")))
+        );
+        assert_eq!(queued.flow(), v6_len);
+        assert_eq!(
+            ingress.recv_tagged().await,
+            Some(Ingress::To(v6, generation, Bytes::from_static(b"j")))
+        );
+        assert_eq!((queued.flow(), total.load(Ordering::Acquire)), (0, 0));
+        // An own datagram still counts its payload alone.
+        let own = QueuedDatagram::new(Bytes::from_static(b"own"), Arc::clone(&queued));
+        assert_eq!(queued.flow(), 3);
+        drop(own);
+        assert_eq!(queued.flow(), 0);
     }
 }

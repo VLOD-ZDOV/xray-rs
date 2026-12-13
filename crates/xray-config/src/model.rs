@@ -208,6 +208,9 @@ pub struct RoutingLeastLoadCost {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DnsConfig {
     pub fake_ip: Option<DnsFakeIpConfig>,
+    /// Xray-core's `fakedns` servers when they fake only some names: kept
+    /// in place among `servers`, which then lists the other servers only.
+    pub fake_dns_split: Option<DnsFakeSplitConfig>,
     pub servers: Vec<DnsServerConfig>,
     /// `dns.hosts` entries, keyed by DNS-normalized `full:` names with the
     /// remaining matchers scanned in config order.
@@ -262,6 +265,10 @@ pub enum DnsServerTransport {
     HttpsRouted,
     /// DNS over HTTPS dialed directly through the local network stack.
     HttpsLocal,
+    /// DNS POST over cleartext HTTP/2 through Xray routing.
+    H2cRouted,
+    /// DNS POST over cleartext HTTP/2 through a local TCP socket.
+    H2cLocal,
     /// DNS over QUIC dialed directly through the local network stack.
     QuicLocal,
     /// Xray-core's `localhost`: the platform resolver the core bootstraps
@@ -295,7 +302,7 @@ pub enum DnsServerConfig {
 pub struct DnsNameServerConfig {
     pub endpoint: DnsServerEndpoint,
     pub transport: DnsServerTransport,
-    /// HTTP path and optional query for DoH transports.
+    /// HTTP path and optional query for HTTP/2 DNS transports.
     pub https_path: Option<String>,
     /// Compiled with [`compile_dns_domain_matchers`] semantics.
     pub domains: DomainMatcherSet,
@@ -350,7 +357,7 @@ impl DnsServerConfig {
         }
     }
 
-    /// Returns the HTTP path and optional query used by a DoH server.
+    /// Returns the HTTP path and optional query used by an HTTP/2 DNS server.
     pub fn https_path(&self) -> Option<&str> {
         match self {
             Self::Policy(server) => server.https_path.as_deref(),
@@ -425,6 +432,28 @@ pub struct DnsFakeIpConfig {
     pub ipv4_pool: IpCidr,
     pub pool_size: u32,
     pub ttl: u32,
+}
+
+/// `fakedns` entries that Xray-core asks for some names only, and the pool
+/// they share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsFakeSplitConfig {
+    pub fake_ip: DnsFakeIpConfig,
+    pub servers: Vec<DnsFakeServerConfig>,
+}
+
+/// One `fakedns` entry: its index in `dns.servers` as written, and the
+/// fields Xray-core's client reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsFakeServerConfig {
+    pub position: usize,
+    pub domains: DomainMatcherSet,
+    pub expected_ips: DnsIpFilter,
+    pub unexpected_ips: DnsIpFilter,
+    pub skip_fallback: bool,
+    pub final_query: bool,
+    pub query_strategy: DnsQueryStrategy,
+    pub check_system_routes: bool,
 }
 
 /// A routing rule. Each condition is `None` when the rule sets none and
@@ -948,8 +977,8 @@ pub struct InboundConfig {
     pub protocol: InboundProtocol,
     pub listen: String,
     pub port: u16,
-    /// Explicit consent to expose an unauthenticated SOCKS/HTTP listener
-    /// beyond loopback. Runtime code enforces this even for programmatically
+    /// Explicit consent to expose an unauthenticated SOCKS/HTTP listener or
+    /// a dokodemo-door forwarder beyond loopback. Runtime code enforces this even for programmatically
     /// constructed configurations.
     pub allow_unauthenticated_lan: bool,
     pub sniffing: Option<InboundSniffingConfig>,
@@ -989,6 +1018,9 @@ pub enum SniffingDestination {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundProtocol {
     Tproxy(TproxySettings),
+    /// `dokodemo-door` (or `tunnel`) without `followRedirect`: every flow
+    /// goes to one fixed destination.
+    Forward(ForwardSettings),
     Socks(SocksInboundSettings),
     Http(HttpInboundSettings),
     Tun,
@@ -1025,6 +1057,23 @@ impl Default for SocksInboundSettings {
             udp_address: None,
         }
     }
+}
+
+/// A `dokodemo-door` forwarder, as Xray-core's `proxy/dokodemo` runs one
+/// without `followRedirect`: a TCP and/or UDP listener on one port whose
+/// every flow is routed to `address`:`port`. A `portMap` entry for the
+/// inbound's port is already folded into these two fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardSettings {
+    pub tcp: bool,
+    pub udp: bool,
+    /// The destination host. `None` is Xray-core's default: the loopback
+    /// address of the family of the address the flow arrived on (`127.0.0.1`
+    /// or `::1`).
+    pub address: Option<TargetAddr>,
+    /// The destination port; 0 is the port the flow arrived on, the
+    /// inbound's own.
+    pub port: u16,
 }
 
 /// Linux transparent interception; the operator owns routing/firewall rules.
@@ -1540,6 +1589,10 @@ pub struct WireguardOutboundSettings {
     pub mtu: u16,
     /// Literal DNS servers contacted through the WireGuard tunnel.
     pub remote_dns: Vec<std::net::IpAddr>,
+    /// Xray-core's `reserved`: written over bytes 1..3 of every datagram
+    /// sent, for every peer. An absent, empty or all-zero value is `None`;
+    /// both send the zeros WireGuard puts there.
+    pub reserved: Option<[u8; 3]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

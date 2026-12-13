@@ -50,6 +50,7 @@ struct Replaced {
     tcp_sudoku: Option<Arc<crate::sudoku::SudokuConfig>>,
     tcp_xmc: Option<Arc<crate::xmc::XmcConfig>>,
     realm_resolver: Option<Arc<dyn crate::DnsResolver>>,
+    datagram_hop: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -404,6 +405,34 @@ impl TransportDialer {
         self.resolved_tcp_connector.is_some()
     }
 
+    /// Attaches what carries datagrams that would otherwise leave on a
+    /// socket of their own, beside the outbound that carries TCP. The core
+    /// owns its type; this dialer only hands it back.
+    pub fn with_datagram_hop(mut self, hop: Arc<dyn std::any::Any + Send + Sync>) -> Self {
+        Arc::make_mut(self.replaced.get_or_insert_with(Default::default)).datagram_hop = Some(hop);
+        self
+    }
+
+    /// What [`Self::with_datagram_hop`] attached.
+    pub fn datagram_hop(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.replaced.as_ref()?.datagram_hop.as_deref()
+    }
+
+    /// The addresses a dial through the outbound that carries TCP takes for
+    /// the server named `domain`, as that outbound looks it up; `None` when
+    /// there is no such outbound or it leaves the lookup to the caller.
+    pub async fn lookup_chained_server(
+        &self,
+        domain: &str,
+        port: u16,
+        resolver: &dyn crate::DnsResolver,
+    ) -> Option<Result<Vec<SocketAddr>, TransportError>> {
+        self.resolved_tcp_connector
+            .as_ref()?
+            .lookup_server(domain, port, resolver)
+            .await
+    }
+
     /// The same trust policy and socket protector used by this dialer.
     pub fn tls_connector(&self) -> &TlsConnector {
         &self.tls
@@ -741,12 +770,24 @@ impl TransportDialer {
                 }
             }
             ConnectorConfig::Reality(reality_config) => {
-                if self.resolved_tcp_connector.is_some() {
-                    return Err(TransportError::UnsupportedChainedTransport("REALITY"));
-                }
                 let Some(reality) = &self.reality else {
                     return Err(TransportError::UnsupportedConnectorConfig("reality"));
                 };
+                if self.resolved_tcp_connector.is_some() {
+                    // Xray-core runs `reality.UClient` over whatever its
+                    // `dialerProxy` returns. Validate before the chain does
+                    // any I/O; an engine that dials its own socket would
+                    // leave the chain, so it fails instead.
+                    let prepared = reality
+                        .prepare_preconnected(reality_config, original_target)?
+                        .ok_or(TransportError::UnsupportedChainedTransport("REALITY"))?;
+                    // The chained carrier with its masks and fragment, each
+                    // applied once, as under chained TLS.
+                    let stream = self
+                        .connect_tcp_carrier(original_target, candidates, happy_eyeballs)
+                        .await?;
+                    return prepared.complete_over_stream(stream).await;
+                }
 
                 let first = candidates
                     .first()
@@ -1026,6 +1067,75 @@ mod tests {
         assert!(
             error.to_string().contains("failed to bind to interface"),
             "{error}"
+        );
+    }
+
+    struct NoHop;
+    #[async_trait::async_trait]
+    impl crate::ResolvedTcpConnector for NoHop {
+        async fn connect_resolved(
+            &self,
+            _: &Target,
+            _: &[SocketAddr],
+            _: Option<&HappyEyeballsConfig>,
+        ) -> Result<BoxedTransportStream, TransportError> {
+            panic!("a refused carrier dials nothing")
+        }
+    }
+
+    /// The carriers a chain cannot carry fail with their exact text before
+    /// anything is dialed: their own UDP, or a direct peer.
+    #[tokio::test]
+    async fn chained_carriers_that_need_their_own_socket_keep_their_text() {
+        let dialer = TransportDialer::system()
+            .unwrap()
+            .with_resolved_tcp_connector(Arc::new(NoHop));
+        let target = Target::new(
+            TargetAddr::Domain("server.test".to_owned()),
+            443,
+            xray_routing::Network::Tcp,
+        );
+        let kcp = crate::kcp::KcpConfig {
+            mtu: 1350,
+            tti: 20,
+            uplink_capacity: 5,
+            downlink_capacity: 20,
+            cwnd_multiplier: 1,
+            max_sending_window: 2 * 1024 * 1024,
+            masks: Vec::new(),
+            noise: None,
+            xdns: None,
+            realm: None,
+            xicmp: None,
+        };
+        let tls = ConnectorConfig::Tls(crate::TlsClientConfig {
+            server_name: "server.test".into(),
+            allow_insecure: false,
+            pinned_peer_cert_sha256: vec![],
+            verify_peer_cert_by_name: vec![],
+            custom_roots: vec![],
+            alpn: vec!["h3".into()],
+            fingerprint: None,
+        });
+        let mkcp = dialer
+            .connect_kcp(&ConnectorConfig::Tcp, &kcp, &target, &[])
+            .await
+            .err()
+            .unwrap();
+        let h3 = dialer.h3_dial_material(&tls, false).err().unwrap();
+        let association = dialer
+            .connect_raw_stream_with_peer(&ConnectorConfig::Tcp, &target, &[], None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(mkcp.to_string(), "mKCP cannot use a chained TCP carrier");
+        assert_eq!(
+            h3.to_string(),
+            "XHTTP HTTP/3 cannot use a chained TCP carrier"
+        );
+        assert_eq!(
+            association.to_string(),
+            "UDP association cannot use a chained TCP carrier"
         );
     }
 }

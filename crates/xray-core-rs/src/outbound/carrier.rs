@@ -159,6 +159,15 @@ impl StreamCarrier {
         if matches!(self.transport_layer, TransportLayer::Xdrive(_)) {
             return Ok(Vec::new());
         }
+        // Through `dialerProxy`, the hop looks the server up as it would.
+        if let RoutingTargetAddr::Domain(domain) = &self.server.addr {
+            if let Some(found) = dialer
+                .lookup_chained_server(domain, self.server.port, resolver)
+                .await
+            {
+                return Ok(found?);
+            }
+        }
         let resolver = DomainStrategyResolver::new(resolver, self.domain_strategy);
         address_port::resolve_server(&self.server, self.address_port, &resolver, dialer).await
     }
@@ -189,6 +198,15 @@ impl StreamCarrier {
         let base = dialer;
         let dialer = self.dialer(base);
         let dialer = dialer.as_ref();
+        if let TransportLayer::Xdrive(xdrive) = &self.transport_layer {
+            if self.domain_strategy.has_strategy() {
+                let resolver = Arc::new(DomainStrategyResolver::new(
+                    dialer.realm_env().resolver,
+                    self.domain_strategy,
+                ));
+                return Ok(xdrive.open_stream_with_resolver(dialer, resolver).await?);
+            }
+        }
         if let Some(down) = &self.download {
             let TransportLayer::Xhttp(up) = &self.transport_layer else {
                 return Err(invalid_xhttp_configuration(

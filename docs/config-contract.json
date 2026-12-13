@@ -16,6 +16,7 @@
       "fields": [
         "serverName",
         "fingerprint",
+        "password",
         "publicKey",
         "shortId",
         "spiderX",
@@ -662,7 +663,7 @@
         "serveExpiredTTL"
       ],
       "id": "DNS_SERVER",
-      "notes": "expectedIPs is an alias of expectIPs. clientIp replaces dns.clientIp for this server. address localhost, in any case, asks the core's bootstrap resolver (dns.hosts, then the platform resolver) instead of the wire, with Xray-core's local domain rules added to domains; its port is ignored. address fakedns is Xray-core's FakeDNS and no server: it turns on dns.fakeIp from the root fakeDns pools, and only as the first entry, without domains, while no other server lists domains or is localhost; dns.fakeIp fakes every name, so a fakedns Xray-core reaches for some names only fails. domains takes an array or a comma-separated string of domain rules as Xray-core reads them, plain text being a substring. URL, address/port, query-family and domain/IP-filter combinations are checked by the parser."
+      "notes": "expectedIPs is an alias of expectIPs. clientIp replaces dns.clientIp for this server. address localhost, in any case, asks the core's bootstrap resolver (dns.hosts, then the platform resolver) instead of the wire, with Xray-core's local domain rules added to domains; its port is ignored. address fakedns is Xray-core's FakeDNS client, handing out addresses from the root fakeDns pools. First, plain (no domains, skipFallback, IP filters or queryStrategy) and beside no server with domains or localhost, it turns on dns.fakeIp, which fakes every name. Anywhere else it stays in its place: a name whose plan reaches it gets a fake IPv4 address, after the servers ahead of it fail, internal lookups skip it, and an AAAA query it would answer is answered empty. Such a fakedns fails beside dns.fakeIp or enableParallelQuery, without another server, or without an IPv4 pool. domains takes an array or a comma-separated string of domain rules as Xray-core reads them, plain text being a substring. URL, address/port, query-family and domain/IP-filter combinations are checked by the parser."
     },
     {
       "context": "$.fakeDns; $.fakeDns[]",
@@ -671,7 +672,7 @@
         "poolSize"
       ],
       "id": "FAKE_DNS_POOL",
-      "notes": "Xray-core's FakeDNS pools, one object or an array; fakedns is the same key. Used only while dns.servers has a fakedns entry, and then as dns.fakeIp with a 60-second TTL: the first IPv4 pool, with poolSize (absent or 0: up to 65535) within its usable addresses. IPv6 pools are ignored with a warning, as fake addresses are IPv4 only. Without fakeDns, fakedns takes Xray-core's 198.18.0.0/15. dns.fakeIp, when set, wins."
+      "notes": "Xray-core's FakeDNS pools, one object or an array; fakedns is the same key. Used only while dns.servers has a fakedns entry, with a 60-second TTL: the first IPv4 pool, with poolSize (absent or 0: up to 65535) within its usable addresses. IPv6 pools are ignored with a warning, as fake addresses are IPv4 only. Without fakeDns, fakedns takes Xray-core's 198.18.0.0/15. dns.fakeIp, when set, wins."
     },
     {
       "context": "$.dns.fakeIp",
@@ -1098,7 +1099,7 @@
         "streamSettings"
       ],
       "id": "TPROXY_INBOUND",
-      "notes": "Linux transparent TCP/UDP interception only. Xray's protocol name tunnel is an alias. Firewall and policy routes remain operator-owned; no host network mutation."
+      "notes": "Xray's protocol name tunnel is an alias. With settings.followRedirect true: Linux transparent TCP/UDP interception (TPROXY) only, firewall and policy routes operator-owned, no host network mutation. Without it: a forwarder on one port sending every flow to settings.address and settings.port, listening on loopback unless settings.allowUnauthenticatedLan is true."
     },
     {
       "context": "$.inbounds[].settings (dokodemo-door)",
@@ -1109,7 +1110,26 @@
         "userLevel"
       ],
       "id": "TPROXY_SETTINGS",
-      "notes": "followRedirect must be true; network tcp/udp/tcp,udp (default tcp). Destination rewriting and REDIRECT mode are unsupported."
+      "notes": "The TPROXY form: followRedirect is true; network tcp/udp/tcp,udp (default tcp). Destination rewriting and REDIRECT mode (followRedirect without sockopt.tproxy=tproxy) are unsupported."
+    },
+    {
+      "context": "$.inbounds[].settings (dokodemo-door forwarder)",
+      "fields": [
+        "address",
+        "port",
+        "rewriteAddress",
+        "rewritePort",
+        "network",
+        "allowedNetwork",
+        "portMap",
+        "followRedirect",
+        "userLevel",
+        "allowUnauthenticatedLan",
+        "udp",
+        "allowTransparent"
+      ],
+      "id": "FORWARD_SETTINGS",
+      "notes": "Read as Xray-core v26.11.9 reads it, with followRedirect absent, null or false. address (an IP or a domain; rewriteAddress unless address is non-null) and port (a 0..65535 integer; rewritePort unless port is nonzero) are where every flow goes; an absent address is the loopback address of the family the flow arrived on, a zero port the inbound's own. network tcp, udp or both (allowedNetwork when null; default tcp). portMap's entry for the inbound's port replaces the destination host and/or port with its host:port value's nonempty parts; any other key, which could only match on another listening port, is refused, as port ranges are. udp and allowTransparent, which Xray-core does not read, are type-checked and ignored with a warning. allowUnauthenticatedLan, this core's own, permits a listener beyond loopback."
     },
     {
       "context": "$.inbounds[].streamSettings (dokodemo-door)",
@@ -1120,6 +1140,16 @@
       ],
       "id": "TPROXY_STREAM",
       "notes": "Only raw/tcp with none security."
+    },
+    {
+      "context": "$.inbounds[].streamSettings (dokodemo-door forwarder)",
+      "fields": [
+        "network",
+        "security",
+        "sockopt"
+      ],
+      "id": "FORWARD_STREAM",
+      "notes": "Only raw/tcp with none security; sockopt takes no field, and tproxy needs the TPROXY form."
     },
     {
       "context": "$.inbounds[].streamSettings.sockopt (dokodemo-door)",
@@ -1243,7 +1273,7 @@
         "transportLayer"
       ],
       "id": "PROXY",
-      "notes": "Legacy form with migration warning; prefer sockopt.dialerProxy. Requires nonempty tag and transportLayer=true. REALITY chains fail parsing; cycles and additional carrier constraints are validated by core compilation."
+      "notes": "Legacy form with migration warning; prefer sockopt.dialerProxy. Requires nonempty tag and transportLayer=true. Cycles and additional carrier constraints are validated by core compilation."
     },
     {
       "context": "streamSettings.finalmask.quicParams",
@@ -1548,7 +1578,7 @@
         "remoteDNS"
       ],
       "id": "WIREGUARD",
-      "notes": "1..8 distinct peers, at most 256 total allowed-IP prefixes, up to one local address per family, MTU 1280..1420; userspace TCP and MTU-sized UDP. Optional 32-byte PSK. remoteDNS accepts up to 8 IP literals, default Cloudflare IPv4/IPv6; destination DNS runs through the tunnel with bounded TTL caching, for the families of the local addresses, IPv6 first when there is an IPv6 one. domainStrategy is not read, of any value, as Xray-core v26.10.31 has none. streamSettings may hold sockopt and finalmask.udp: sockopt's options go on the UDP sockets, and its domainStrategy selects the address of a domain peer endpoint as Xray-core's does. UDP masks take one peer and go on its one socket, opened anew with their state at every rebind, as Xray-core dials it to the first peer's endpoint; udphop, realm and mkcp-legacy are refused. Nonzero reserved bytes and chaining are unsupported."
+      "notes": "1..8 distinct peers, at most 256 total allowed-IP prefixes, up to one local address per family, MTU 1280..1420; userspace TCP and MTU-sized UDP. Optional 32-byte PSK. remoteDNS accepts up to 8 IP literals, default Cloudflare IPv4/IPv6; destination DNS runs through the tunnel with bounded TTL caching, for the families of the local addresses, IPv6 first when there is an IPv6 one. domainStrategy is not read, of any value, as Xray-core v26.10.31 has none. streamSettings may hold sockopt and finalmask.udp: sockopt's options go on the UDP sockets, and its domainStrategy selects the address of a domain peer endpoint as Xray-core's does. UDP masks take one peer and go on its one socket, opened anew with their state at every rebind, as Xray-core dials it to the first peer's endpoint; udphop, realm and mkcp-legacy are refused. reserved is null, an array of 0..255 or base64, of 0 or 3 bytes, written over bytes 1..3 of every datagram sent, inside the masks, and those bytes are cleared on every datagram received, as Xray-core does. Chaining is unsupported."
     },
     {
       "context": "$.outbounds[].settings.peers[] (wireguard)",
@@ -1631,7 +1661,7 @@
         "auth"
       ],
       "id": "HYSTERIA_TRANSPORT",
-      "notes": "Version 2 and bounded authentication; stock QUIC TLS/h3, default bounded BBR configuration. FinalMask Salamander, UDP noise and udpHop are supported. Other QUIC/socket overrides, fingerprints and bandwidth overrides are rejected."
+      "notes": "Version 2 and bounded authentication; stock QUIC TLS/h3, default bounded BBR configuration. FinalMask Salamander, UDP noise and udpHop are supported. A tlsSettings fingerprint is ignored with a warning, as Xray-core ignores it. Other QUIC/socket overrides and bandwidth overrides are rejected."
     },
     {
       "context": "streamSettings.finalmask.quicParams.udpHop",
@@ -1698,7 +1728,7 @@
         "vnext"
       ],
       "id": "VMESS",
-      "notes": "AEAD only. A non-null address is the simplified form, the server and its one user in these fields, and vnext is not read, as in Xray-core; otherwise exactly one vnext entry with one user. id is a UUID, or 1 to 30 bytes of text that name one as Xray-core's uuid.ParseString does. auto/aes-128-gcm/chacha20-poly1305; nonzero alterId rejected."
+      "notes": "AEAD only. A non-null address is the simplified form, the server and its one user in these fields, and vnext is not read, as in Xray-core; otherwise exactly one vnext entry with one user. id is a UUID, or 1 to 30 bytes of text that name one as Xray-core's uuid.ParseString does. security aes-128-gcm or chacha20-poly1305, ignoring case; every other string, none and zero included, is auto, as in Xray-core v26.11.9. alterId is ignored, as in Xray-core."
     },
     {
       "context": "$.outbounds[].settings.vnext[0] (vmess)",
@@ -1721,7 +1751,7 @@
         "email"
       ],
       "id": "VMESS_USER",
-      "notes": "UUID, supported AEAD body cipher, zero/absent alterId; experiments accepts AuthenticatedLength and NoTerminationSignal, separated by |. Credentials are redacted."
+      "notes": "UUID; security and alterId as in the simplified form; experiments accepts AuthenticatedLength and NoTerminationSignal, separated by |. Credentials are redacted."
     },
     {
       "context": "$.outbounds[].settings (trojan)",
