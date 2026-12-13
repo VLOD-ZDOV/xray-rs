@@ -2015,20 +2015,41 @@ impl Router {
             _ => RoutingDomainStrategy::AsIs,
         };
 
+        let mut proxy_map: HashMap<&str, &str> = HashMap::with_capacity(dialer_proxies.len());
         for (tag, proxy_tag) in &dialer_proxies {
             if !outbounds.contains_key(proxy_tag) {
                 return Err("there is no outbound handler for dialerProxy".to_string());
             }
-            let mut visited = std::collections::HashSet::new();
-            visited.insert(tag.clone());
-            let mut curr = proxy_tag;
-            while let Some((_, next)) = dialer_proxies.iter().find(|(t, _)| t == curr) {
-                if !visited.insert(next.clone()) {
-                    return Err(format!(
-                        "cycle detected in dialerProxy / proxySettings: {next}"
-                    ));
+            proxy_map.insert(tag.as_str(), proxy_tag.as_str());
+        }
+        // 3-state DFS: 1 = on current path, 2 = verified acyclic.
+        let mut state: HashMap<&str, u8> = HashMap::with_capacity(dialer_proxies.len());
+        let mut path: Vec<&str> = Vec::new();
+        for (tag, _) in &dialer_proxies {
+            if state.contains_key(tag.as_str()) {
+                continue;
+            }
+            let mut curr = tag.as_str();
+            loop {
+                match state.get(curr).copied() {
+                    Some(1) => {
+                        return Err(format!(
+                            "cycle detected in dialerProxy / proxySettings: {curr}"
+                        ));
+                    }
+                    Some(_) => break,
+                    None => {
+                        state.insert(curr, 1);
+                        path.push(curr);
+                        let Some(&next) = proxy_map.get(curr) else {
+                            break;
+                        };
+                        curr = next;
+                    }
                 }
-                curr = next;
+            }
+            for node in path.drain(..) {
+                state.insert(node, 2);
             }
         }
 
@@ -3428,6 +3449,34 @@ mod tests {
         assert_eq!(r.route(&src).await.tag, "warp");
         src.source = "198.51.100.7:5000".parse().unwrap();
         assert_eq!(r.route(&src).await.tag, "direct");
+
+        let dot_rule = router(json!({
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}, {"tag": "warp", "protocol": "blackhole"}],
+            "routing": {"rules": [
+                {"type": "field", "outboundTag": "warp", "domain": ["domain:.example.com"]}
+            ]}
+        }));
+        assert_eq!(
+            dot_rule
+                .route(&query(Some("sub.example.com"), None, 443))
+                .await
+                .tag,
+            "warp"
+        );
+        assert_eq!(
+            dot_rule
+                .route(&query(Some(".example.com"), None, 443))
+                .await
+                .tag,
+            "warp"
+        );
+        assert_eq!(
+            dot_rule
+                .route(&query(Some("example.com"), None, 443))
+                .await
+                .tag,
+            "direct"
+        );
     }
 
     #[test]

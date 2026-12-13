@@ -827,10 +827,15 @@ impl KcpSession {
         }
     }
 
-    pub fn process_ack(&mut self, ack: AckSegment) {
+    pub fn process_ack(&mut self, mut ack: AckSegment) {
         self.clean_send_queue(ack.receiving_next);
-        for &num in &ack.number_list {
+        if ack.number_list.len() == 1 {
+            let num = ack.number_list[0];
             self.send_queue.retain(|s| s.number != num);
+        } else if !ack.number_list.is_empty() {
+            ack.number_list.sort_unstable();
+            self.send_queue
+                .retain(|s| ack.number_list.binary_search(&s.number).is_err());
         }
         if ack.timestamp != 0 {
             let now = self.now_ms();

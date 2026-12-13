@@ -439,9 +439,12 @@ pub fn xhttp_h3_quic_config(settings: Option<&QuicParamsSettings>) -> Result<H3Q
     config.keep_alive_interval = match settings.keep_alive_period_secs {
         0 => None,
         value if value > 0 => {
-            Some(Duration::from_secs(u64::try_from(value).map_err(|_| {
-                "finalmask.quicParams.keepAlivePeriod is negative".to_owned()
-            })?))
+            let interval = Duration::from_secs(
+                u64::try_from(value)
+                    .map_err(|_| "finalmask.quicParams.keepAlivePeriod is negative".to_owned())?,
+            );
+            let cap = (config.max_idle_timeout / 2).max(Duration::from_secs(1));
+            Some(interval.min(cap))
         }
         _ => {
             return Err("finalmask.quicParams.keepAlivePeriod is negative".to_owned());

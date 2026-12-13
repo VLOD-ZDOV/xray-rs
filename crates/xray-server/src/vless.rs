@@ -85,7 +85,29 @@ pub enum ParseError {
 }
 
 /// Parses a request header. Returns the request and the header length.
+#[cfg(test)]
 pub fn parse_request(buf: &[u8], users: &[User]) -> Result<(Request, usize), ParseError> {
+    parse_request_with(buf, |masked| {
+        users.iter().position(|u| {
+            let mut user_id = u.id;
+            user_id[6] = 0;
+            user_id[7] = 0;
+            user_id == *masked
+        })
+    })
+}
+
+pub fn parse_request_indexed(
+    buf: &[u8],
+    index: &std::collections::HashMap<[u8; 16], usize>,
+) -> Result<(Request, usize), ParseError> {
+    parse_request_with(buf, |masked| index.get(masked).copied())
+}
+
+fn parse_request_with(
+    buf: &[u8],
+    lookup: impl FnOnce(&[u8; 16]) -> Option<usize>,
+) -> Result<(Request, usize), ParseError> {
     let mut r = Cursor { buf, pos: 0 };
     let version = r.u8()?;
     if version != 0 {
@@ -98,15 +120,7 @@ pub fn parse_request(buf: &[u8], users: &[User]) -> Result<(Request, usize), Par
     masked.copy_from_slice(id);
     masked[6] = 0;
     masked[7] = 0;
-    let user = users
-        .iter()
-        .position(|u| {
-            let mut user_id = u.id;
-            user_id[6] = 0;
-            user_id[7] = 0;
-            user_id == masked
-        })
-        .ok_or(ParseError::Invalid("unknown user"))?;
+    let user = lookup(&masked).ok_or(ParseError::Invalid("unknown user"))?;
     let vless_route = u16::from_be_bytes([id[6], id[7]]);
     let addons_len = r.u8()? as usize;
     let addons_bytes = r.take(addons_len)?;
@@ -512,6 +526,30 @@ pub struct HysteriaUser {
     pub level: u32,
 }
 
+/// Cached O(1) lookup tables built lazily from `Context::users`.
+pub struct UserLookupIndex {
+    pub vless_by_id: std::collections::HashMap<[u8; 16], usize>,
+    pub trojan_by_hash: std::collections::HashMap<[u8; 56], usize>,
+}
+
+impl UserLookupIndex {
+    fn build(users: &[User]) -> Self {
+        let mut vless_by_id = std::collections::HashMap::with_capacity(users.len());
+        let mut trojan_by_hash = std::collections::HashMap::with_capacity(users.len());
+        for (idx, u) in users.iter().enumerate() {
+            let mut masked = u.id;
+            masked[6] = 0;
+            masked[7] = 0;
+            vless_by_id.entry(masked).or_insert(idx);
+            trojan_by_hash.entry(u.hash).or_insert(idx);
+        }
+        Self {
+            vless_by_id,
+            trojan_by_hash,
+        }
+    }
+}
+
 pub struct Context {
     pub tag: String,
     pub port: u16,
@@ -529,19 +567,38 @@ pub struct Context {
     pub vless_encryption: Option<Arc<xray_vless_encryption::Server>>,
     /// VMess keys derived from `users`; rebuilt lazily after any change to them.
     pub vmess_keys: std::sync::Mutex<Option<Arc<crate::vmess::Keys>>>,
+    /// O(1) user lookup tables derived from `users`; rebuilt lazily after changes.
+    pub user_index: std::sync::Mutex<Option<Arc<UserLookupIndex>>>,
     pub ss_users_version: std::sync::atomic::AtomicU64,
 }
 
 impl Context {
-    /// Write access to `users`. Clears the VMess key cache under the write lock, so a
-    /// reader that builds the cache under the read lock never stores stale keys.
+    /// Write access to `users`. Clears derived user caches under the write lock, so a
+    /// reader that builds a cache under the read lock never stores stale entries.
     fn users_mut(&self) -> std::sync::RwLockWriteGuard<'_, Vec<User>> {
         let users = self.users.write().unwrap_or_else(PoisonError::into_inner);
         *self
             .vmess_keys
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .user_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         users
+    }
+
+    pub fn user_lookup(&self, users: &[User]) -> Arc<UserLookupIndex> {
+        let mut guard = self
+            .user_index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            return Arc::clone(existing);
+        }
+        let built = Arc::new(UserLookupIndex::build(users));
+        *guard = Some(Arc::clone(&built));
+        built
     }
 
     /// HandlerService AddUser; errors use Xray's wording, which 3x-ui matches on.
@@ -735,7 +792,8 @@ where
             // The user is copied out so a concurrent removal cannot shift the index.
             let parsed = {
                 let users = ctx.users.read().unwrap_or_else(PoisonError::into_inner);
-                parse_request(&buf, &users).map(|(request, len)| {
+                let index = ctx.user_lookup(&users);
+                parse_request_indexed(&buf, &index.vless_by_id).map(|(request, len)| {
                     let user = users[request.user].clone();
                     (request, len, user)
                 })
@@ -2043,6 +2101,7 @@ mod tests {
             )),
             vless_encryption: None,
             vmess_keys: Default::default(),
+            user_index: Default::default(),
             ss_users_version: std::sync::atomic::AtomicU64::new(0),
         };
 

@@ -446,8 +446,178 @@ pub struct PaddingObfs {
 }
 
 pub fn load(path: &str) -> Result<Config, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))?;
-    parse(&raw)
+    load_merged(&[path.to_owned()]).map(|(config, _)| config)
+}
+
+fn read_config_source(path: &str) -> Result<String, String> {
+    if path == "stdin:" {
+        use std::io::Read;
+        let mut raw = String::new();
+        std::io::stdin()
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("failed to read stdin: {e}"))?;
+        Ok(raw)
+    } else {
+        fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))
+    }
+}
+
+fn parse_json_value(raw: &str) -> Result<Value, String> {
+    let stripped = strip_json_comments(raw);
+    let mut root: Value =
+        serde_json::from_str(&stripped).map_err(|e| format!("invalid JSON: {e}"))?;
+    normalize_sections(&mut root);
+    Ok(root)
+}
+
+/// Merges `overlay` into `base` following Xray-core's `infra/conf/xray.go` `Override` rules.
+fn merge_config_values(base: &mut Value, overlay: Value, file_name: &str) -> Result<(), String> {
+    let Some(base_obj) = base.as_object_mut() else {
+        return Err("config root must be a JSON object".into());
+    };
+    let Value::Object(overlay_obj) = overlay else {
+        return Err(format!("config {file_name} root must be a JSON object"));
+    };
+
+    for (key, val) in overlay_obj {
+        if val.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "env" => {
+                if let Value::Object(new_env) = val {
+                    if let Some(Value::Object(cur_env)) = base_obj.get_mut("env") {
+                        cur_env.extend(new_env);
+                    } else {
+                        base_obj.insert(key, Value::Object(new_env));
+                    }
+                } else {
+                    base_obj.insert(key, val);
+                }
+            }
+            "inbounds" => {
+                let Value::Array(items) = val else {
+                    base_obj.insert(key, val);
+                    continue;
+                };
+                let entry = base_obj
+                    .entry("inbounds")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !entry.is_array() {
+                    *entry = Value::Array(Vec::new());
+                }
+                let arr = entry.as_array_mut().expect("inbounds array");
+                let mut tag_index: HashMap<String, usize> = arr
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, cur)| {
+                        cur.get("tag")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                            .map(|t| (t.to_owned(), idx))
+                    })
+                    .collect();
+                for item in items {
+                    let tag = item
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_owned);
+                    if let Some(tag) = tag {
+                        if let Some(&pos) = tag_index.get(&tag) {
+                            arr[pos] = item;
+                            continue;
+                        }
+                        tag_index.insert(tag, arr.len());
+                    }
+                    arr.push(item);
+                }
+            }
+            "outbounds" => {
+                let Value::Array(items) = val else {
+                    base_obj.insert(key, val);
+                    continue;
+                };
+                let entry = base_obj
+                    .entry("outbounds")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !entry.is_array() {
+                    *entry = Value::Array(Vec::new());
+                }
+                let arr = entry.as_array_mut().expect("outbounds array");
+                let mut tag_index: HashMap<String, usize> = arr
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, cur)| {
+                        cur.get("tag")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                            .map(|t| (t.to_owned(), idx))
+                    })
+                    .collect();
+                let is_tail = file_name.to_ascii_lowercase().contains("tail");
+                let mut prepends = Vec::new();
+                for item in items {
+                    let tag = item
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_owned);
+                    if let Some(tag) = tag {
+                        if let Some(&pos) = tag_index.get(&tag) {
+                            arr[pos] = item;
+                            continue;
+                        }
+                    }
+                    if is_tail {
+                        if let Some(tag) = item
+                            .get("tag")
+                            .and_then(Value::as_str)
+                            .filter(|t| !t.is_empty())
+                        {
+                            tag_index.insert(tag.to_owned(), arr.len());
+                        }
+                        arr.push(item);
+                    } else {
+                        prepends.push(item);
+                    }
+                }
+                if !prepends.is_empty() {
+                    prepends.extend(std::mem::take(arr));
+                    *arr = prepends;
+                }
+            }
+            _ => {
+                base_obj.insert(key, val);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn load_merged(paths: &[String]) -> Result<(Config, Value), String> {
+    if paths.is_empty() {
+        return Err("no config files specified".into());
+    }
+    let mut merged: Option<Value> = None;
+    for path in paths {
+        let raw = read_config_source(path)?;
+        let doc = parse_json_value(&raw)?;
+        match &mut merged {
+            None => {
+                if !doc.is_object() {
+                    return Err(format!("config {path} root must be a JSON object"));
+                }
+                merged = Some(doc);
+            }
+            Some(base) => {
+                merge_config_values(base, doc, path)?;
+            }
+        }
+    }
+    let root = merged.expect("paths is non-empty");
+    let config = parse_value(root.clone())?;
+    Ok((config, root))
 }
 
 /// Xray's top-level sections. Go matches JSON names without case, so
@@ -472,6 +642,14 @@ const SECTIONS: [&str; 17] = [
     "env",
 ];
 
+static XRAY_JSON_KEYS_MAP: std::sync::LazyLock<HashMap<String, &'static str>> =
+    std::sync::LazyLock::new(|| {
+        crate::xray_keys::XRAY_JSON_KEYS
+            .iter()
+            .map(|&k| (k.to_ascii_lowercase(), k))
+            .collect()
+    });
+
 /// Gives nested keys Xray's spelling when they match one of its field names
 /// without case, as Go's JSON decoding does. Maps whose keys are data, not
 /// field names, are left alone.
@@ -488,13 +666,10 @@ fn normalize_keys(value: &mut Value) {
         Value::Object(map) => {
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
-                let canonical = crate::xray_keys::XRAY_JSON_KEYS
-                    .iter()
-                    .find(|k| k.eq_ignore_ascii_case(&key) && **k != key);
-                if let Some(canonical) = canonical {
-                    if !map.contains_key(*canonical) {
+                if let Some(&canonical) = XRAY_JSON_KEYS_MAP.get(&key.to_ascii_lowercase()) {
+                    if canonical != key && !map.contains_key(canonical) {
                         if let Some(child) = map.remove(&key) {
-                            map.insert((*canonical).to_owned(), child);
+                            map.insert(canonical.to_owned(), child);
                         }
                     }
                 }
@@ -780,11 +955,13 @@ fn strip_json_comments(raw: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+#[cfg(test)]
 pub fn parse(raw: &str) -> Result<Config, String> {
-    let stripped = strip_json_comments(raw);
-    let mut root: Value =
-        serde_json::from_str(&stripped).map_err(|e| format!("invalid JSON: {e}"))?;
-    normalize_sections(&mut root);
+    let root = parse_json_value(raw)?;
+    parse_value(root)
+}
+
+fn parse_value(root: Value) -> Result<Config, String> {
     let mut env_map = HashMap::new();
     if let Some(env_obj) = root.get("env").and_then(Value::as_object) {
         for (k, v) in env_obj {

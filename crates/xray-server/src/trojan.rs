@@ -63,16 +63,35 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Parses a Trojan request header from the incoming byte buffer.
+#[cfg(test)]
 pub fn parse_request(buf: &[u8], users: &[User]) -> Result<(Request, usize), ParseError> {
+    parse_request_with(buf, |token| {
+        users.iter().position(|u| constant_time_eq(&u.hash, token))
+    })
+}
+
+pub fn parse_request_indexed(
+    buf: &[u8],
+    users: &[User],
+    index: &std::collections::HashMap<[u8; 56], usize>,
+) -> Result<(Request, usize), ParseError> {
+    parse_request_with(buf, |token| {
+        let key: [u8; 56] = token.try_into().ok()?;
+        let &idx = index.get(&key)?;
+        constant_time_eq(&users.get(idx)?.hash, token).then_some(idx)
+    })
+}
+
+fn parse_request_with(
+    buf: &[u8],
+    lookup: impl FnOnce(&[u8]) -> Option<usize>,
+) -> Result<(Request, usize), ParseError> {
     if buf.len() < 58 {
         return Err(ParseError::Incomplete);
     }
     let token = &buf[..56];
     // Xray reads the two delimiter bytes without checking their contents.
-    let user_index = users
-        .iter()
-        .position(|u| constant_time_eq(&u.hash, token))
-        .ok_or(ParseError::Invalid("unknown user"))?;
+    let user_index = lookup(token).ok_or(ParseError::Invalid("unknown user"))?;
 
     let mut pos = 58;
     if buf.len() <= pos {
@@ -164,7 +183,8 @@ where
         loop {
             let parsed = {
                 let users = ctx.users.read().unwrap_or_else(PoisonError::into_inner);
-                parse_request(&buf, &users).map(|(request, len)| {
+                let index = ctx.user_lookup(&users);
+                parse_request_indexed(&buf, &users, &index.trojan_by_hash).map(|(request, len)| {
                     let user = users[request.user_index].clone();
                     (request, len, user)
                 })

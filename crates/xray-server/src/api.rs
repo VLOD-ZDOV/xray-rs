@@ -1787,6 +1787,44 @@ fn ip_octets(ip: std::net::IpAddr) -> Vec<u8> {
     }
 }
 
+fn ip_rules_to_strings(rules: Vec<IpRuleProto>) -> Result<Vec<String>, Response<Body>> {
+    let mut ips = Vec::new();
+    for ip in rules {
+        if let Some(c) = ip.custom {
+            if !c.ip.is_empty() {
+                let addr = match c.ip.len() {
+                    4 => <[u8; 4]>::try_from(&c.ip[..]).map(std::net::IpAddr::from),
+                    16 => <[u8; 16]>::try_from(&c.ip[..]).map(std::net::IpAddr::from),
+                    _ => return Err(status(INVALID_ARGUMENT, "invalid IP length")),
+                };
+                let Ok(addr) = addr else {
+                    return Err(status(INVALID_ARGUMENT, "invalid IP length"));
+                };
+                ips.push(format!("{addr}/{}", c.prefix));
+            }
+        } else if let Some(g) = ip.geoip {
+            ips.push(format!("geoip:{}", g.code));
+        }
+    }
+    Ok(ips)
+}
+
+fn port_list_to_string(pl: Option<PortListProto>) -> Option<String> {
+    let pl = pl?;
+    let ports: Vec<String> = pl
+        .range
+        .iter()
+        .map(|p| {
+            if p.from == p.to {
+                format!("{}", p.from)
+            } else {
+                format!("{}-{}", p.from, p.to)
+            }
+        })
+        .collect();
+    (!ports.is_empty()).then(|| ports.join(","))
+}
+
 async fn handle_router(method: &str, message: Bytes, router: &Arc<Router>) -> Response<Body> {
     match method {
         "AddRule" => match AddRuleRequest::decode(message) {
@@ -1845,33 +1883,26 @@ async fn handle_router(method: &str, message: Bytes, router: &Arc<Router>) -> Re
                             if !domains.is_empty() {
                                 rule_obj.insert("domain".into(), serde_json::json!(domains));
                             }
-                            let mut ips = Vec::new();
-                            for ip in r.ip {
-                                if let Some(c) = ip.custom {
-                                    if !c.ip.is_empty() {
-                                        let ip = match c.ip.len() {
-                                            4 => <[u8; 4]>::try_from(&c.ip[..])
-                                                .map(std::net::IpAddr::from),
-                                            16 => <[u8; 16]>::try_from(&c.ip[..])
-                                                .map(std::net::IpAddr::from),
-                                            _ => {
-                                                return status(
-                                                    INVALID_ARGUMENT,
-                                                    "invalid IP length",
-                                                )
-                                            }
-                                        };
-                                        let Ok(ip) = ip else {
-                                            return status(INVALID_ARGUMENT, "invalid IP length");
-                                        };
-                                        ips.push(format!("{ip}/{}", c.prefix));
-                                    }
-                                } else if let Some(g) = ip.geoip {
-                                    ips.push(format!("geoip:{}", g.code));
-                                }
-                            }
+                            let ips = match ip_rules_to_strings(r.ip) {
+                                Ok(v) => v,
+                                Err(resp) => return resp,
+                            };
                             if !ips.is_empty() {
                                 rule_obj.insert("ip".into(), serde_json::json!(ips));
+                            }
+                            let source_ips = match ip_rules_to_strings(r.source_ip) {
+                                Ok(v) => v,
+                                Err(resp) => return resp,
+                            };
+                            if !source_ips.is_empty() {
+                                rule_obj.insert("source".into(), serde_json::json!(source_ips));
+                            }
+                            let local_ips = match ip_rules_to_strings(r.local_ip) {
+                                Ok(v) => v,
+                                Err(resp) => return resp,
+                            };
+                            if !local_ips.is_empty() {
+                                rule_obj.insert("localIP".into(), serde_json::json!(local_ips));
                             }
                             if !r.networks.is_empty() {
                                 let nets: Vec<&str> = r
@@ -1903,22 +1934,17 @@ async fn handle_router(method: &str, message: Bytes, router: &Arc<Router>) -> Re
                             if !r.attributes.is_empty() {
                                 rule_obj.insert("attrs".into(), serde_json::json!(r.attributes));
                             }
-                            if let Some(pl) = r.port_list {
-                                let ports: Vec<String> = pl
-                                    .range
-                                    .iter()
-                                    .map(|p| {
-                                        if p.from == p.to {
-                                            format!("{}", p.from)
-                                        } else {
-                                            format!("{}-{}", p.from, p.to)
-                                        }
-                                    })
-                                    .collect();
-                                if !ports.is_empty() {
-                                    rule_obj
-                                        .insert("port".into(), serde_json::json!(ports.join(",")));
-                                }
+                            if let Some(ports) = port_list_to_string(r.port_list) {
+                                rule_obj.insert("port".into(), serde_json::json!(ports));
+                            }
+                            if let Some(ports) = port_list_to_string(r.source_port_list) {
+                                rule_obj.insert("sourcePort".into(), serde_json::json!(ports));
+                            }
+                            if let Some(ports) = port_list_to_string(r.local_port_list) {
+                                rule_obj.insert("localPort".into(), serde_json::json!(ports));
+                            }
+                            if let Some(routes) = port_list_to_string(r.vless_route_list) {
+                                rule_obj.insert("vlessRoute".into(), serde_json::json!(routes));
                             }
                             match router.parse_rule(&serde_json::Value::Object(rule_obj)) {
                                 Ok(parsed_rule) => parsed_rules.push(parsed_rule),
@@ -3313,6 +3339,7 @@ mod tests {
             )),
             vless_encryption: None,
             vmess_keys: Default::default(),
+            user_index: Default::default(),
             ss_users_version: std::sync::atomic::AtomicU64::new(0),
         };
 
@@ -3759,6 +3786,7 @@ mod tests {
             )),
             vless_encryption: None,
             vmess_keys: Default::default(),
+            user_index: Default::default(),
             ss_users_version: std::sync::atomic::AtomicU64::new(0),
         });
 

@@ -5,6 +5,8 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod api;
+mod api_cli;
+mod cli;
 mod config;
 mod dns;
 mod dns_outbound;
@@ -104,18 +106,21 @@ fn main() -> ExitCode {
         return run_test_route(&args[1..]);
     }
     match first_command {
-        Some("x25519") => return run_x25519(&args[1..]),
-        Some("uuid") => return run_uuid(&args[1..]),
-        Some("version") => {
+        Some("v") | Some("version") => {
             print_version();
             return ExitCode::SUCCESS;
         }
         Some("h") | Some("help") => {
-            print_usage();
-            return ExitCode::SUCCESS;
+            return cli::print_help(args.get(1).map(String::as_str));
+        }
+        Some("api") if first == Some("api") => {
+            return api_cli::run(&args[1..]);
         }
         Some("run") => {}
         Some(other) if first.is_some_and(|arg| !arg.starts_with('-')) => {
+            if let Some(code) = cli::dispatch(other, &args[1..]) {
+                return code;
+            }
             eprintln!("{} {other}: unknown command", program_name());
             eprintln!("run `{} help` for usage", program_name());
             return ExitCode::from(2u8);
@@ -123,9 +128,17 @@ fn main() -> ExitCode {
         _ => {}
     }
 
-    let mut config_path = None;
+    let run_args = if first == Some("run") {
+        &args[1..]
+    } else {
+        &args[..]
+    };
+    let mut config_paths: Vec<String> = Vec::new();
+    let mut conf_dir: Option<String> = None;
+    let mut format = "auto".to_owned();
     let mut test_only = false;
-    let mut iter = args.iter().map(String::as_str);
+    let mut dump_only = false;
+    let mut iter = run_args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
         // Positional arguments after `run` are ignored, as Xray does.
         if !arg.starts_with('-') {
@@ -136,9 +149,32 @@ fn main() -> ExitCode {
                 print_usage();
                 return ExitCode::SUCCESS;
             }
+            "v" | "version" => {
+                print_version();
+                return ExitCode::SUCCESS;
+            }
             "t" | "test" => test_only = true,
+            "dump" => dump_only = true,
             "c" | "config" => match iter.next() {
-                Some(value) => config_path = Some(value.to_owned()),
+                Some(value) => config_paths.push(value.to_owned()),
+                None => {
+                    return usage_error(
+                        format!("flag needs an argument: {arg}"),
+                        &format!("{} run [-c config.json]", program_name()),
+                    );
+                }
+            },
+            "confdir" => match iter.next() {
+                Some(value) => conf_dir = Some(value.to_owned()),
+                None => {
+                    return usage_error(
+                        format!("flag needs an argument: {arg}"),
+                        &format!("{} run [-c config.json]", program_name()),
+                    );
+                }
+            },
+            "format" => match iter.next() {
+                Some(value) => format = value.to_owned(),
                 None => {
                     return usage_error(
                         format!("flag needs an argument: {arg}"),
@@ -147,7 +183,19 @@ fn main() -> ExitCode {
                 }
             },
             other if other.starts_with("config=") || other.starts_with("c=") => {
-                config_path = other.split_once('=').map(|(_, v)| v.to_owned());
+                if let Some((_, v)) = other.split_once('=') {
+                    config_paths.push(v.to_owned());
+                }
+            }
+            other if other.starts_with("confdir=") => {
+                if let Some((_, v)) = other.split_once('=') {
+                    conf_dir = Some(v.to_owned());
+                }
+            }
+            other if other.starts_with("format=") => {
+                if let Some((_, v)) = other.split_once('=') {
+                    format = v.to_owned();
+                }
             }
             _ => {
                 return usage_error(
@@ -157,12 +205,45 @@ fn main() -> ExitCode {
             }
         }
     }
-    let config_path = config_path.unwrap_or_else(|| "config.json".to_owned());
+
+    if !matches!(format.to_ascii_lowercase().as_str(), "auto" | "json") {
+        if !dump_only {
+            print_version();
+        }
+        return fail_start(format!(
+            "unsupported config format {format:?}: only json is supported"
+        ));
+    }
+
+    let resolved_paths = match collect_config_paths(&config_paths, conf_dir.as_deref()) {
+        Ok(paths) => paths,
+        Err(e) => {
+            if !dump_only {
+                print_version();
+            }
+            return fail_start(e);
+        }
+    };
+
+    if dump_only {
+        return match config::load_merged(&resolved_paths) {
+            Ok((_, merged)) => {
+                if let Ok(pretty) = serde_json::to_string_pretty(&merged) {
+                    outln!("{pretty}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                outln!("{e}");
+                ExitCode::from(23)
+            }
+        };
+    }
 
     // Xray prints its version before touching the config, including on failure.
     print_version();
-    let config = match config::load(&config_path) {
-        Ok(config) => config,
+    let (config, _) = match config::load_merged(&resolved_paths) {
+        Ok(result) => result,
         Err(e) => return fail_start(e),
     };
     for (k, v) in &config.env {
@@ -210,7 +291,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn program_name() -> String {
+pub(crate) fn program_name() -> String {
     std::env::args()
         .next()
         .and_then(|path| {
@@ -221,6 +302,67 @@ fn program_name() -> String {
         .unwrap_or_else(|| "xray-server".to_owned())
 }
 
+fn collect_config_paths(
+    explicit: &[String],
+    conf_dir: Option<&str>,
+) -> Result<Vec<String>, String> {
+    use std::io::IsTerminal;
+
+    let mut paths = Vec::new();
+    let effective_dir = conf_dir
+        .map(str::to_owned)
+        .filter(|d| !d.is_empty())
+        .or_else(|| {
+            std::env::var("XRAY_LOCATION_CONFDIR")
+                .ok()
+                .filter(|d| !d.is_empty())
+        });
+
+    if let Some(dir) = effective_dir {
+        let dir_path = std::path::Path::new(&dir);
+        if dir_path.is_dir() {
+            let mut entries: Vec<String> = std::fs::read_dir(dir_path)
+                .map_err(|e| format!("failed to read confdir {dir}: {e}"))?
+                .filter_map(|res| res.ok())
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    let lower = name_str.to_ascii_lowercase();
+                    if lower.ends_with(".json") || lower.ends_with(".jsonc") {
+                        Some(entry.path().to_string_lossy().into_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            entries.sort();
+            paths.extend(entries);
+        } else if conf_dir.is_some() {
+            return Err(format!("confdir {dir:?} is not a directory"));
+        }
+    }
+
+    paths.extend(explicit.iter().cloned());
+    if !paths.is_empty() {
+        return Ok(paths);
+    }
+
+    for candidate in ["config.json", "config.jsonc"] {
+        if std::path::Path::new(candidate).is_file() {
+            return Ok(vec![candidate.to_owned()]);
+        }
+    }
+    if let Ok(env_cfg) = std::env::var("XRAY_LOCATION_CONFIG") {
+        if !env_cfg.is_empty() && std::path::Path::new(&env_cfg).is_file() {
+            return Ok(vec![env_cfg]);
+        }
+    }
+    if !std::io::stdin().is_terminal() {
+        return Ok(vec!["stdin:".to_owned()]);
+    }
+    Ok(vec!["config.json".to_owned()])
+}
+
 fn print_version() {
     outln!(
         "Xray {COMPAT_VERSION} (xray-rs {})",
@@ -228,18 +370,31 @@ fn print_version() {
     );
 }
 
-fn print_usage() {
+pub(crate) fn print_usage() {
     let name = program_name();
-    outln!("Usage: {name} run [-c <config.json>] [-test]");
-    outln!("       {name} -c <config.json> [-test]");
-    outln!("       {name} -version");
-    outln!("       {name} uuid [-i <text>]");
-    outln!("       {name} x25519 [-i <private-key>] [--std-encoding]");
-    outln!("       {name} test-route -c <config.json> [OPTIONS]");
+    outln!("Usage: {name} <command> [arguments]");
     outln!();
-    outln!("Options:");
-    outln!("  -c, -config <FILE>  Configuration file (default: config.json)");
+    outln!("The commands are:");
+    outln!("  run         Run Xray with config, the default command");
+    outln!("  version     Show current version of Xray");
+    outln!("  uuid        Generate UUIDv4 or UUIDv5 (VLESS)");
+    outln!("  x25519      Generate key pair for X25519 key exchange (REALITY, VLESS Encryption)");
+    outln!("  wg          Generate key pair for X25519 key exchange (WireGuard)");
+    outln!("  mldsa65     Generate key pair for ML-DSA-65 post-quantum signature (REALITY)");
+    outln!("  mlkem768    Generate key pair for ML-KEM-768 post-quantum key exchange (VLESS Encryption)");
+    outln!("  vlessenc    Generate decryption/encryption json pair (VLESS Encryption)");
+    outln!("  tls         TLS tools (cert, ech, hash, ping)");
+    outln!("  base64      Encode and decode Base64");
+    outln!("  api         Call an API in an Xray process");
+    outln!("  test-route  Explain routing decision for a query");
+    outln!();
+    outln!("Run options:");
+    outln!("  -c, -config <FILE>  Configuration file (repeatable, or stdin:)");
+    outln!("  -confdir <DIR>      Directory with multiple json/jsonc configs");
+    outln!("  -format <FORMAT>    Configuration format (auto, json)");
+    outln!("  -dump               Dump merged config and exit");
     outln!("  -t, -test           Test the configuration and exit");
+    outln!("  -v, -version        Show version and exit");
     outln!("  -h, -help           Show this help");
 }
 
@@ -257,7 +412,7 @@ fn fail_runtime(message: impl std::fmt::Display) -> ExitCode {
 }
 
 /// Flag errors exit with code 2 in Xray (Go's `flag` package).
-fn usage_error(message: impl std::fmt::Display, usage: &str) -> ExitCode {
+pub(crate) fn usage_error(message: impl std::fmt::Display, usage: &str) -> ExitCode {
     let name = program_name();
     eprintln!("{message}");
     eprintln!("usage: {usage}");
@@ -537,6 +692,7 @@ pub(crate) async fn start_inbound(
         )),
         vless_encryption: inbound.vless_encryption.clone(),
         vmess_keys: Default::default(),
+        user_index: Default::default(),
         ss_users_version: std::sync::atomic::AtomicU64::new(0),
     });
 
@@ -2512,146 +2668,6 @@ fn run_test_route(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_uuid(args: &[String]) -> ExitCode {
-    let mut input = None;
-    let mut iter = args.iter().map(String::as_str);
-    while let Some(arg) = iter.next() {
-        if !arg.starts_with('-') {
-            continue;
-        }
-        let name = arg.trim_start_matches('-');
-        if name == "i" {
-            match iter.next() {
-                Some(value) => input = Some(value.to_owned()),
-                None => {
-                    return usage_error(
-                        format!("flag needs an argument: {arg}"),
-                        &format!("{} uuid [-i \"example\"]", program_name()),
-                    );
-                }
-            }
-        } else if let Some(value) = name.strip_prefix("i=") {
-            input = Some(value.to_owned());
-        } else {
-            return usage_error(
-                format!("flag provided but not defined: {arg}"),
-                &format!("{} uuid [-i \"example\"]", program_name()),
-            );
-        }
-    }
-    // Mirrors Xray's uuid command: no input is random, up to 30 bytes becomes a
-    // name-based UUIDv5 in the nil namespace, anything longer is refused.
-    let value = match input.as_deref() {
-        None | Some("") => uuid::Uuid::new_v4().to_string(),
-        Some(text) if text.len() <= 30 => {
-            uuid::Uuid::new_v5(&uuid::Uuid::nil(), text.as_bytes()).to_string()
-        }
-        Some(_) => {
-            outln!("Input must be within 30 bytes.");
-            return ExitCode::SUCCESS;
-        }
-    };
-    outln!("{value}");
-    ExitCode::SUCCESS
-}
-
-fn run_x25519(args: &[String]) -> ExitCode {
-    match generate_or_derive_x25519(args) {
-        Ok((private, public, hash)) => {
-            outln!("PrivateKey: {private}");
-            outln!("Password (PublicKey): {public}");
-            outln!("Hash32: {hash}");
-            ExitCode::SUCCESS
-        }
-        Err(X25519Error::Message(message)) => {
-            outln!("{message}");
-            ExitCode::SUCCESS
-        }
-        Err(X25519Error::Usage(message)) => usage_error(
-            message,
-            &format!(
-                "{} x25519 [-i \"private key\"] [--std-encoding]",
-                program_name()
-            ),
-        ),
-    }
-}
-
-#[derive(Debug)]
-enum X25519Error {
-    /// Xray prints invalid keys and exits successfully; keep that for scripts.
-    Message(String),
-    Usage(String),
-}
-
-fn generate_or_derive_x25519(args: &[String]) -> Result<(String, String, String), X25519Error> {
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-    use base64::Engine;
-
-    let mut custom_i = None;
-    let mut std_encoding = false;
-    let mut iter = args.iter().map(String::as_str);
-    while let Some(arg) = iter.next() {
-        if !arg.starts_with('-') {
-            continue;
-        }
-        let name = arg.trim_start_matches('-');
-        if name == "i" {
-            let Some(value) = iter.next() else {
-                return Err(X25519Error::Usage(format!("flag needs an argument: {arg}")));
-            };
-            // An empty value means "generate a fresh key", as in Xray.
-            custom_i = (!value.is_empty()).then(|| value.to_string());
-        } else if let Some(value) = name.strip_prefix("i=") {
-            custom_i = (!value.is_empty()).then(|| value.to_string());
-        } else if name == "std-encoding" {
-            std_encoding = true;
-        } else {
-            return Err(X25519Error::Usage(format!(
-                "flag provided but not defined: {arg}"
-            )));
-        }
-    }
-
-    let encoding = if std_encoding {
-        &STANDARD
-    } else {
-        &URL_SAFE_NO_PAD
-    };
-    let mut private = [0u8; 32];
-    match custom_i {
-        Some(custom) => {
-            let Ok(decoded) = encoding.decode(custom.as_bytes()) else {
-                return Err(X25519Error::Message(
-                    "Invalid length of X25519 private key.".into(),
-                ));
-            };
-            if decoded.len() != 32 {
-                return Err(X25519Error::Message(
-                    "Invalid length of X25519 private key.".into(),
-                ));
-            }
-            private.copy_from_slice(&decoded);
-        }
-        None => {
-            use rand::RngCore;
-            rand::rngs::OsRng.fill_bytes(&mut private);
-        }
-    }
-    // The same clamping Xray applies before printing the private key.
-    private[0] &= 248;
-    private[31] &= 127;
-    private[31] |= 64;
-    let secret = x25519_dalek::StaticSecret::from(private);
-    let public = x25519_dalek::PublicKey::from(&secret);
-    let hash = blake3::hash(public.as_bytes());
-    Ok((
-        encoding.encode(private),
-        encoding.encode(public.as_bytes()),
-        encoding.encode(hash.as_bytes()),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2815,22 +2831,270 @@ mod tests {
 
     #[test]
     fn test_x25519_generation_and_derivation() {
-        let (priv1, pub1, hash1) = generate_or_derive_x25519(&[]).unwrap();
+        let (priv1, pub1, hash1) = cli::generate_or_derive_x25519(None, false).unwrap();
         assert_eq!(priv1.len(), 43);
         assert_eq!(pub1.len(), 43);
         assert_eq!(hash1.len(), 43);
 
-        let args = vec!["-i".to_string(), priv1.clone()];
-        let (priv2, pub2, hash2) = generate_or_derive_x25519(&args).unwrap();
+        let (priv2, pub2, hash2) = cli::generate_or_derive_x25519(Some(&priv1), false).unwrap();
         assert_eq!(priv2, priv1);
         assert_eq!(pub2, pub1);
         assert_eq!(hash2, hash1);
 
-        let bad_args = vec!["-i".to_string(), "not-a-valid-key".to_string()];
-        assert!(matches!(
-            generate_or_derive_x25519(&bad_args),
-            Err(X25519Error::Message(_))
-        ));
+        assert!(cli::generate_or_derive_x25519(Some("not-a-valid-key"), false).is_err());
+
+        let (wg_priv, wg_pub, wg_hash) = cli::generate_or_derive_x25519(None, true).unwrap();
+        assert_eq!(wg_priv.len(), 44);
+        assert_eq!(wg_pub.len(), 44);
+        assert_eq!(wg_hash.len(), 44);
+        let (wg_priv2, wg_pub2, wg_hash2) =
+            cli::generate_or_derive_x25519(Some(&wg_priv), true).unwrap();
+        assert_eq!((wg_priv2, wg_pub2, wg_hash2), (wg_priv, wg_pub, wg_hash));
+    }
+
+    #[test]
+    fn test_mldsa65_mlkem768_and_vlessenc() {
+        let (seed, verify) = cli::generate_or_derive_mldsa65(None).unwrap();
+        assert_eq!(seed.len(), 43);
+        let (seed2, verify2) = cli::generate_or_derive_mldsa65(Some(&seed)).unwrap();
+        assert_eq!(seed2, seed);
+        assert_eq!(verify2, verify);
+        assert!(cli::generate_or_derive_mldsa65(Some("short")).is_err());
+
+        let (kseed, kclient, khash) = cli::generate_or_derive_mlkem768(None).unwrap();
+        assert_eq!(kseed.len(), 86);
+        assert_eq!(khash.len(), 43);
+        let (kseed2, kclient2, khash2) = cli::generate_or_derive_mlkem768(Some(&kseed)).unwrap();
+        assert_eq!((kseed2, kclient2, khash2), (kseed, kclient, khash));
+        assert!(cli::generate_or_derive_mlkem768(Some("short")).is_err());
+
+        let vlessenc = cli::format_vlessenc_output();
+        assert!(vlessenc.contains("Authentication: X25519, not Post-Quantum"));
+        assert!(vlessenc.contains("Authentication: ML-KEM-768, Post-Quantum"));
+        for line in vlessenc.lines() {
+            if let Some(rest) = line.strip_prefix("\"decryption\": \"") {
+                let dec = rest.trim_end_matches('"');
+                let parsed = dec.parse::<xray_vless_encryption::ServerConfig>();
+                assert!(parsed.is_ok(), "server decryption failed to parse: {dec}");
+            } else if let Some(rest) = line.strip_prefix("\"encryption\": \"") {
+                let enc = rest.trim_end_matches('"');
+                let parsed = enc.parse::<xray_vless_encryption::Encryption>();
+                assert!(parsed.is_ok(), "client encryption failed to parse: {enc}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_tls_cert_ech_hash_and_base64() {
+        let dur = cli::parse_go_duration("240h30m").unwrap();
+        assert_eq!(dur, std::time::Duration::from_secs(240 * 3600 + 30 * 60));
+
+        let (cert_pem, key_pem) = cli::generate_tls_cert(
+            &["example.test".into()],
+            "Test CN",
+            "Test Org",
+            true,
+            std::time::Duration::from_secs(3600),
+        )
+        .unwrap();
+        assert!(cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(key_pem.contains("BEGIN PRIVATE KEY"));
+
+        let hashes = cli::cert_hashes_from_bytes(cert_pem.as_bytes()).unwrap();
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(hashes[0].0, "Test CN");
+        assert_eq!(hashes[0].1.len(), 64);
+
+        use base64::Engine;
+        let (cfg, keys) = cli::generate_or_restore_ech("ech.test", None).unwrap();
+        let keys_b64 = base64::engine::general_purpose::STANDARD.encode(&keys);
+        let (cfg2, keys2) = cli::generate_or_restore_ech("ignored", Some(&keys_b64)).unwrap();
+        assert_eq!(cfg2, cfg);
+        assert_eq!(keys2, keys);
+        assert!(cli::generate_or_restore_ech("x", Some("AAAA")).is_err());
+
+        let payload = b"hello xray base64!\x00\xff";
+        let plain = cli::encode_xray_base64(payload, false).unwrap();
+        assert!(plain.starts_with("base64:"));
+        assert_eq!(cli::decode_xray_base64(&plain, false).unwrap(), payload);
+
+        let gz = cli::encode_xray_base64(payload, true).unwrap();
+        assert!(gz.starts_with("base64+gzip:"));
+        assert_eq!(cli::decode_xray_base64(&gz, false).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_config_merge_confdir_semantics() {
+        let dir = std::env::temp_dir().join(format!("xray_merge_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let f1 = dir.join("01-base.json");
+        let f2 = dir.join("02-override.json");
+        let f3 = dir.join("03-tail.json");
+        std::fs::write(
+            &f1,
+            r#"{"inbounds": [{"tag": "in-1", "port": 10001, "listen": "127.0.0.1", "protocol": "socks"}], "outbounds": [{"tag": "direct", "protocol": "freedom"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &f2,
+            r#"{"inbounds": [{"tag": "in-1", "port": 10002, "listen": "127.0.0.1", "protocol": "socks"}], "outbounds": [{"tag": "prepended", "protocol": "blackhole"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &f3,
+            r#"{"outbounds": [{"tag": "appended", "protocol": "blackhole"}]}"#,
+        )
+        .unwrap();
+
+        let paths = vec![
+            f1.to_string_lossy().into_owned(),
+            f2.to_string_lossy().into_owned(),
+            f3.to_string_lossy().into_owned(),
+        ];
+        let (cfg, merged) = config::load_merged(&paths).unwrap();
+        assert_eq!(cfg.inbounds.len(), 1);
+        assert_eq!(cfg.inbounds[0].port, 10002);
+        let merged_tags: Vec<&str> = merged["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["tag"].as_str())
+            .collect();
+        assert_eq!(merged_tags, vec!["prepended", "direct", "appended"]);
+
+        let collected = collect_config_paths(&[], Some(&dir.to_string_lossy())).unwrap();
+        assert_eq!(collected.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_api_cli_end_to_end() {
+        stats::init(stats::Policy::default());
+        let router = Arc::new(
+            routing::Router::build(
+                &serde_json::json!({
+                    "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+                }),
+                &[],
+            )
+            .unwrap(),
+        );
+        let inbound_manager = Arc::new(api::InboundManager::new(router.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        api::serve(
+            addr,
+            vec![
+                "statsservice".into(),
+                "handlerservice".into(),
+                "loggerservice".into(),
+                "routingservice".into(),
+            ],
+            inbound_manager,
+            router,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let server = addr.to_string();
+        let sys: api::SysStatsResponse = api_cli::grpc_unary(
+            &server,
+            "/xray.app.stats.command.StatsService/GetSysStats",
+            &api::RestartLoggerRequest {},
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(sys.num_goroutine >= 1);
+
+        let lsi: api::ListInboundsResponse = api_cli::grpc_unary(
+            &server,
+            "/xray.app.proxyman.command.HandlerService/ListInbounds",
+            &api::ListInboundsRequest { is_only_tags: true },
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(lsi.inbounds.is_empty());
+
+        let lso: api::ListOutboundsResponse = api_cli::grpc_unary(
+            &server,
+            "/xray.app.proxyman.command.HandlerService/ListOutbounds",
+            &api::ListOutboundsRequest {},
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lso.outbounds.len(), 1);
+        assert_eq!(lso.outbounds[0].tag, "direct");
+
+        let _: api::RestartLoggerResponse = api_cli::grpc_unary(
+            &server,
+            "/xray.app.log.command.LoggerService/RestartLogger",
+            &api::RestartLoggerRequest {},
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        use prost::Message;
+        let rcfg = api::RouterConfigProto {
+            domain_strategy: 0,
+            rule: vec![api::RoutingRuleProto {
+                tag: "direct".into(),
+                rule_tag: "test-sib-rule".into(),
+                source_ip: vec![api::IpRuleProto {
+                    geoip: None,
+                    custom: Some(api::CidrProto {
+                        ip: vec![192, 0, 2, 10].into(),
+                        prefix: 32,
+                    }),
+                }],
+                ..Default::default()
+            }],
+            balancing_rule: Vec::new(),
+            script: String::new(),
+        };
+        let _: api::AddRuleResponse = api_cli::grpc_unary(
+            &server,
+            "/xray.app.router.command.RoutingService/AddRule",
+            &api::AddRuleRequest {
+                config: Some(api::TypedMessage {
+                    r#type: "xray.app.router.Config".into(),
+                    value: rcfg.encode_to_vec().into(),
+                }),
+                should_append: true,
+            },
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        let rules: api::ListRuleResponse = api_cli::grpc_unary(
+            &server,
+            "/xray.app.router.command.RoutingService/ListRule",
+            &api::ListRuleRequest {},
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rules.rules.len(), 1);
+        assert_eq!(rules.rules[0].rule_tag, "test-sib-rule");
+
+        let _: api::RemoveRuleResponse = api_cli::grpc_unary(
+            &server,
+            "/xray.app.router.command.RoutingService/RemoveRule",
+            &api::RemoveRuleRequest {
+                rule_tag: "test-sib-rule".into(),
+            },
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
     }
 
     #[test]

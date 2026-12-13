@@ -450,13 +450,15 @@ impl Observatory {
             };
 
             {
+                let outbound_set: std::collections::HashSet<&str> =
+                    outbounds.iter().map(String::as_str).collect();
                 let mut map = self
                     .status
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // The burst loop owns the tags matching its own selector.
                 map.retain(|tag, _| {
-                    outbounds.contains(tag)
+                    outbound_set.contains(tag.as_str())
                         || !config.subject_selector.iter().any(|p| tag.starts_with(p))
                 });
             }
@@ -556,17 +558,19 @@ impl Observatory {
             }
 
             {
+                let outbound_set: std::collections::HashSet<&str> =
+                    outbounds.iter().map(String::as_str).collect();
                 let mut res = self
                     .burst_results
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                res.retain(|tag, _| outbounds.contains(tag));
+                res.retain(|tag, _| outbound_set.contains(tag.as_str()));
                 let mut map = self
                     .status
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.retain(|tag, _| {
-                    outbounds.contains(tag)
+                    outbound_set.contains(tag.as_str())
                         || !burst.subject_selector.iter().any(|p| tag.starts_with(p))
                 });
             }
@@ -692,8 +696,10 @@ async fn probe_outbound_inner(
         &host_header,
         &headers,
     );
-    req_bytes.truncate(req_bytes.len() - 2);
-    req_bytes.extend_from_slice(b"Accept-Encoding: gzip\r\n\r\n");
+    if !http_method.eq_ignore_ascii_case("HEAD") {
+        req_bytes.truncate(req_bytes.len() - 2);
+        req_bytes.extend_from_slice(b"Accept-Encoding: gzip\r\n\r\n");
+    }
 
     stream
         .write_all(&req_bytes)
