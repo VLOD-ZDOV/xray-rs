@@ -25,7 +25,7 @@ The server crate and every workspace crate it is built from (`xray-config`,
 | Routing | `domain`, `geosite`, `ip`, `geoip`, `port`, `network`, `inboundTag`, `user`, `source`, `sourcePort`, `localPort`, `localIP`, `protocol`, `attrs`, `vlessRoute`, `process`, `webhook`, `balancerTag`; `domainStrategy` AsIs, IPIfNonMatch, IPOnDemand |
 | DNS and policy | built-in `dns` section (servers, `hosts`, `queryStrategy`), `fakedns`; `policy` levels (timeouts, `bufferSize`, per-user stats and online tracking) |
 | 3x-ui | `-c`, `run -test -c`, `-version`; gRPC `StatsService`, `HandlerService` (users for VLESS, VMess, Trojan and Shadowsocks, `AddInbound`, `RemoveInbound`, `AddOutbound`, `RemoveOutbound`), `RoutingService`, `LoggerService`, `ObservatoryService`; the `log` section (`loglevel`, `access`, `error`, `maskAddress`, `dnsLog`); `metrics` (`/debug/vars`); `version` |
-| CLI | `run`, `-test`, `-c`, `-version`, `-h`, `uuid [-i]`, `x25519 [-i] [--std-encoding]`, `test-route` |
+| CLI | `run`, `-test`, `-c` (repeatable), `-confdir`, `-format`, `-dump`, `-version`, `-h`, `uuid`, `x25519`, `wg`, `mldsa65`, `mlkem768`, `vlessenc`, `tls` (`cert`, `ech`, `hash`, `ping`), `base64`, `api`, `test-route` |
 
 Configuration errors print `Failed to start: ...` and exit with code 23 like
 Xray, so systemd does not restart a core that cannot load its config. Errors
@@ -90,6 +90,18 @@ every core, so that panel is left out.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/server-throughput-dark.svg">
   <img alt="Download through the tunnel in Mbit/s, higher is better. No loss: XHTTP xray-rs 592, Xray-core 550; raw 612 and 560; WebSocket 607 and 504. 5% loss: XHTTP 148 and 142; raw 252 and 251; WebSocket 247 and 245." src="assets/server-throughput-light.svg">
+</picture>
+
+Peer-to-peer loopback suite comparing `xray-server` and `Xray-core` across 512 MiB bulk transfers (VLESS TCP, TLS 1.3, post-quantum ML-KEM-768 VLESS encryption, 16 concurrent streams), 500 short connections across 1,000 configured users, and a symmetric P2P pair (Rust to Rust vs Go to Go). Median of 3 runs, whiskers show min and max.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/p2p-cpu-dark.svg">
+  <img alt="P2P CPU time in seconds, lower is better. VLESS TCP: xray-rs 0.08, Xray-core 0.09. VLESS+TLS: 0.24 vs 0.29. VLESS+PQ: 0.33 vs 0.32. 16 streams: 0.09 vs 0.10. 1k users: 0.09 vs 0.23. P2P pair combined: 0.14 vs 0.16." src="assets/p2p-cpu-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/p2p-memory-dark.svg">
+  <img alt="P2P peak memory VmHWM in MiB, lower is better. VLESS TCP: xray-rs 23.8, Xray-core 41.1. VLESS+TLS: 28.2 vs 43.8. VLESS+PQ: 27.6 vs 39.4. 16 streams: 25.7 vs 43.0. 1k users: 29.3 vs 45.6. P2P pair combined: 46.7 vs 80.5." src="assets/p2p-memory-light.svg">
 </picture>
 
 ## Not supported yet

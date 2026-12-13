@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="440" viewBox="0 0 760 440" role="img" aria-label="P2P CPU time (s), lower is better">
+<rect width="760" height="440" fill="#1a1a19" rx="8"/>
+<text x="24" y="34" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="17" font-weight="600" fill="#ffffff">P2P CPU time (s), lower is better</text>
+<rect x="24" y="52" width="12" height="12" rx="3" fill="#3987e5"/>
+<text x="42" y="62" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" fill="#c3c2b7">xray-rs (this fork)</text>
+<rect x="199" y="52" width="12" height="12" rx="3" fill="#d95926"/>
+<text x="217" y="62" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" fill="#c3c2b7">Xray-core</text>
+<text x="54" y="334.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">0.00</text>
+<line x1="64" y1="270.50" x2="736" y2="270.50" stroke="#2c2c2a" stroke-width="1"/>
+<text x="54" y="274.50" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">0.10</text>
+<line x1="64" y1="211.00" x2="736" y2="211.00" stroke="#2c2c2a" stroke-width="1"/>
+<text x="54" y="215.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">0.20</text>
+<line x1="64" y1="151.50" x2="736" y2="151.50" stroke="#2c2c2a" stroke-width="1"/>
+<text x="54" y="155.50" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">0.30</text>
+<line x1="64" y1="92.00" x2="736" y2="92.00" stroke="#2c2c2a" stroke-width="1"/>
+<text x="54" y="96.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781" text-anchor="end">0.40</text>
+<line x1="64" y1="330" x2="736" y2="330" stroke="#383835" stroke-width="1"/>
+<path d="M 87.00 330.00 L 87.00 286.40 Q 87.00 282.40 91.00 282.40 L 115.00 282.40 Q 119.00 282.40 119.00 286.40 L 119.00 330.00 Z" fill="#3987e5"/>
+<line x1="103.00" y1="288.35" x2="103.00" y2="276.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="98.00" y1="288.35" x2="108.00" y2="288.35" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="98.00" y1="276.45" x2="108.00" y2="276.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="103.00" y="268.45" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.08</text>
+<path d="M 121.00 330.00 L 121.00 280.45 Q 121.00 276.45 125.00 276.45 L 149.00 276.45 Q 153.00 276.45 153.00 280.45 L 153.00 330.00 Z" fill="#d95926"/>
+<line x1="137.00" y1="276.45" x2="137.00" y2="276.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="132.00" y1="276.45" x2="142.00" y2="276.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="132.00" y1="276.45" x2="142.00" y2="276.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="137.00" y="268.45" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.09</text>
+<text x="120.00" y="354" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" fill="#c3c2b7" text-anchor="middle">VLESS TCP</text>
+<path d="M 199.00 330.00 L 199.00 191.20 Q 199.00 187.20 203.00 187.20 L 227.00 187.20 Q 231.00 187.20 231.00 191.20 L 231.00 330.00 Z" fill="#3987e5"/>
+<line x1="215.00" y1="187.20" x2="215.00" y2="181.25" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="210.00" y1="187.20" x2="220.00" y2="187.20" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="210.00" y1="181.25" x2="220.00" y2="181.25" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="215.00" y="173.25" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.24</text>
+<path d="M 233.00 330.00 L 233.00 161.45 Q 233.00 157.45 237.00 157.45 L 261.00 157.45 Q 265.00 157.45 265.00 161.45 L 265.00 330.00 Z" fill="#d95926"/>
+<line x1="249.00" y1="163.40" x2="249.00" y2="157.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="244.00" y1="163.40" x2="254.00" y2="163.40" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="244.00" y1="157.45" x2="254.00" y2="157.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="249.00" y="149.45" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.29</text>
+<text x="232.00" y="354" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" fill="#c3c2b7" text-anchor="middle">VLESS+TLS</text>
+<path d="M 311.00 330.00 L 311.00 137.65 Q 311.00 133.65 315.00 133.65 L 339.00 133.65 Q 343.00 133.65 343.00 137.65 L 343.00 330.00 Z" fill="#3987e5"/>
+<line x1="327.00" y1="139.60" x2="327.00" y2="127.70" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="322.00" y1="139.60" x2="332.00" y2="139.60" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="322.00" y1="127.70" x2="332.00" y2="127.70" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="327.00" y="119.70" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.33</text>
+<path d="M 345.00 330.00 L 345.00 143.60 Q 345.00 139.60 349.00 139.60 L 373.00 139.60 Q 377.00 139.60 377.00 143.60 L 377.00 330.00 Z" fill="#d95926"/>
+<line x1="361.00" y1="139.60" x2="361.00" y2="133.65" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="356.00" y1="139.60" x2="366.00" y2="139.60" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="356.00" y1="133.65" x2="366.00" y2="133.65" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="361.00" y="125.65" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.32</text>
+<text x="344.00" y="354" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" fill="#c3c2b7" text-anchor="middle">VLESS+PQ</text>
+<path d="M 423.00 330.00 L 423.00 280.45 Q 423.00 276.45 427.00 276.45 L 451.00 276.45 Q 455.00 276.45 455.00 280.45 L 455.00 330.00 Z" fill="#3987e5"/>
+<line x1="439.00" y1="276.45" x2="439.00" y2="270.50" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="434.00" y1="276.45" x2="444.00" y2="276.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="434.00" y1="270.50" x2="444.00" y2="270.50" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="439.00" y="262.50" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.09</text>
+<path d="M 457.00 330.00 L 457.00 274.50 Q 457.00 270.50 461.00 270.50 L 485.00 270.50 Q 489.00 270.50 489.00 274.50 L 489.00 330.00 Z" fill="#d95926"/>
+<line x1="473.00" y1="270.50" x2="473.00" y2="264.55" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="468.00" y1="270.50" x2="478.00" y2="270.50" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="468.00" y1="264.55" x2="478.00" y2="264.55" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="473.00" y="256.55" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.10</text>
+<text x="456.00" y="354" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" fill="#c3c2b7" text-anchor="middle">16 streams</text>
+<path d="M 535.00 330.00 L 535.00 280.45 Q 535.00 276.45 539.00 276.45 L 563.00 276.45 Q 567.00 276.45 567.00 280.45 L 567.00 330.00 Z" fill="#3987e5"/>
+<line x1="551.00" y1="276.45" x2="551.00" y2="276.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="546.00" y1="276.45" x2="556.00" y2="276.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="546.00" y1="276.45" x2="556.00" y2="276.45" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="551.00" y="268.45" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.09</text>
+<path d="M 569.00 330.00 L 569.00 197.15 Q 569.00 193.15 573.00 193.15 L 597.00 193.15 Q 601.00 193.15 601.00 197.15 L 601.00 330.00 Z" fill="#d95926"/>
+<line x1="585.00" y1="205.05" x2="585.00" y2="181.25" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="580.00" y1="205.05" x2="590.00" y2="205.05" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="580.00" y1="181.25" x2="590.00" y2="181.25" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="585.00" y="173.25" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.23</text>
+<text x="568.00" y="354" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" fill="#c3c2b7" text-anchor="middle">1k users</text>
+<path d="M 647.00 330.00 L 647.00 250.70 Q 647.00 246.70 651.00 246.70 L 675.00 246.70 Q 679.00 246.70 679.00 250.70 L 679.00 330.00 Z" fill="#3987e5"/>
+<line x1="663.00" y1="252.65" x2="663.00" y2="228.85" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="658.00" y1="252.65" x2="668.00" y2="252.65" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="658.00" y1="228.85" x2="668.00" y2="228.85" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="663.00" y="220.85" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.14</text>
+<path d="M 681.00 330.00 L 681.00 238.80 Q 681.00 234.80 685.00 234.80 L 709.00 234.80 Q 713.00 234.80 713.00 238.80 L 713.00 330.00 Z" fill="#d95926"/>
+<line x1="697.00" y1="240.75" x2="697.00" y2="211.00" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="692.00" y1="240.75" x2="702.00" y2="240.75" stroke="#c3c2b7" stroke-width="1.5"/>
+<line x1="692.00" y1="211.00" x2="702.00" y2="211.00" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="697.00" y="203.00" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#ffffff" text-anchor="middle">0.16</text>
+<text x="680.00" y="354" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="12.5" fill="#c3c2b7" text-anchor="middle">P2P pair*</text>
+<text x="24" y="386" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781">512 MiB per transfer (VLESS TCP, TLS 1.3, PQ ML-KEM-768, 16 streams); 1k users = 500 conns</text>
+<text x="24" y="404" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781">*P2P pair measures client + server combined (Rust-Rust vs Go-Go) · median of 3 runs, whiskers min-max · localhost</text>
+<text x="24" y="422" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="11" fill="#898781">xray-rs 26.11.9 · Xray-core 26.11.9</text>
+</svg>
