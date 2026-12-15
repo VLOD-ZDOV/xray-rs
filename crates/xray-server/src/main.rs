@@ -1913,6 +1913,7 @@ where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let limit = handler.max_header_bytes();
+    let h2_params = handler.h2_params().cloned();
     let requests = Arc::new(ConnRequests::default());
     let tracked = requests.clone();
     let service = service_fn(move |req| {
@@ -1926,11 +1927,33 @@ where
         }
     });
     let mut builder = auto::Builder::new(TokioExecutor::new());
-    builder
-        .http2()
-        .initial_stream_window_size(4 * 1024 * 1024)
+    let mut h2 = builder.http2();
+    h2.initial_stream_window_size(4 * 1024 * 1024)
         .initial_connection_window_size(16 * 1024 * 1024)
         .max_concurrent_streams(1024);
+    if let Some(params) = h2_params {
+        if let Some(v) = params.max_concurrent_streams {
+            h2.max_concurrent_streams(v);
+        }
+        if let Some(v) = params.max_read_frame_size {
+            h2.max_frame_size(v);
+        }
+        if let Some(v) = params.initial_connection_window_size {
+            h2.initial_connection_window_size(v);
+        }
+        if let Some(v) = params.initial_stream_window_size {
+            h2.initial_stream_window_size(v);
+        }
+        if let Some(v) = params.keep_alive_interval {
+            h2.keep_alive_interval(Some(v));
+        }
+        if let Some(v) = params.keep_alive_timeout {
+            h2.keep_alive_timeout(v);
+        }
+        if let Some(v) = params.max_header_list_size {
+            h2.max_header_list_size(v);
+        }
+    }
     // XHTTP header uplink splits data over many headers; Go limits only their total size.
     builder.http1().max_headers(MAX_HEADERS);
     // hyper's own head limit is its read buffer (about 408 KiB by default); a larger

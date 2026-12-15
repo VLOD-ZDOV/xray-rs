@@ -83,6 +83,7 @@ pub use happy_eyeballs::{connect_tcp_dual_stack, connect_tcp_happy_eyeballs, Hap
 pub use memory_class::{memory_class, set_memory_class, MemoryClass};
 pub use network_change::NetworkChanges;
 pub(crate) use penetrating_tls::{Carrier, PenetratingTlsStream};
+pub use quic_congestion::brutal_controller_factory;
 pub use reality_connector::{RealityTlsSession, RealityTlsSessionProvider};
 pub use reality_runtime::{
     RealityHandshakeContextProvider, RealityRuntimeEngine, SystemRealityHandshakeContextProvider,

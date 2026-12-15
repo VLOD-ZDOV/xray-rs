@@ -66,7 +66,7 @@ pub async fn connect(
         Action::Trojan(trojan) => Ok(trojan.connect(host, port).await?),
         Action::Shadowsocks(ss) => Ok(ss.connect(host, port).await?),
         Action::Http(http) => Ok(http.connect(host, port).await?),
-        Action::Dns(dns) => Ok(dns.connect().await?),
+        Action::Dns(dns) => Ok(dns.connect(host, port).await?),
         Action::Hysteria(hysteria) => Ok(hysteria.connect(host, port).await?),
         Action::Reverse(portal) => portal.connect(host, port).await,
         Action::Loopback(inbound_tag) => {
@@ -604,7 +604,10 @@ impl UdpLink {
             Action::Vmess(vmess) => Ok(Self::Vmess(vmess.open_udp(host, port).await?)),
             Action::Trojan(trojan) => Ok(Self::Trojan(trojan.open_udp(host, port).await?)),
             Action::Shadowsocks(ss) => Ok(Self::Shadowsocks(ss.open_udp(host, port).await?)),
-            Action::Dns(dns) => Ok(Self::Dns(Arc::new(DnsUdpSession::new(dns.clone())))),
+            Action::Dns(dns) => Ok(Self::Dns(Arc::new(DnsUdpSession::new(
+                dns.clone(),
+                Some((host.clone(), port)),
+            )))),
             Action::Loopback(inbound_tag) => {
                 let query = Query {
                     inbound: inbound_tag,
@@ -755,7 +758,7 @@ impl ConeUdp {
             Action::Vmess(vmess) => Ok(Self::Vmess(vmess.open_cone_udp())),
             Action::Trojan(trojan) => Ok(Self::Trojan(trojan.open_cone_udp())),
             Action::Shadowsocks(ss) => Ok(Self::Shadowsocks(ss.open_cone_udp().await?)),
-            Action::Dns(dns) => Ok(Self::Dns(Arc::new(DnsUdpSession::new(dns.clone())))),
+            Action::Dns(dns) => Ok(Self::Dns(Arc::new(DnsUdpSession::new(dns.clone(), None)))),
             Action::Loopback(inbound_tag) => {
                 let query = Query {
                     inbound: inbound_tag,
@@ -891,7 +894,7 @@ impl ConeUdp {
             Self::Vmess(vmess) => vmess.send_to(data, addr).await,
             Self::Trojan(trojan) => trojan.send_to(data, addr).await,
             Self::Shadowsocks(ss) => ss.send_to(data, addr).await,
-            Self::Dns(session) => session.send(data).await,
+            Self::Dns(session) => session.send_to(data, addr).await,
         }
     }
 
@@ -925,10 +928,7 @@ impl ConeUdp {
             Self::Vmess(vmess) => vmess.recv_from(buf).await,
             Self::Trojan(trojan) => trojan.recv_from(buf).await,
             Self::Shadowsocks(ss) => ss.recv_from(buf).await,
-            Self::Dns(session) => {
-                let n = session.recv(buf).await?;
-                Ok((n, "127.0.0.1:53".parse().unwrap()))
-            }
+            Self::Dns(session) => session.recv_from(buf).await,
         }
     }
 }
@@ -1024,8 +1024,9 @@ mod tests {
         let dns = crate::dns_outbound::DnsOutbound {
             tag: "dns".into(),
             address: None,
-            port: 53,
-            network: Network::Udp,
+            port: None,
+            network: None,
+            rules: Vec::new(),
             sockopt: None,
         };
 
@@ -1035,7 +1036,7 @@ mod tests {
             0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, b'l',
             b'o', b'c', b'a', b'l', b'h', b'o', b's', b't', 0x00, 0x00, 0x01, 0x00, 0x01,
         ];
-        let resp = dns.resolve_query(&query).await.unwrap();
+        let resp = dns.resolve_query(&query, None).await.unwrap().unwrap();
         assert_eq!(&resp[0..2], &[0x12, 0x34]);
         // QR flag set
         assert_eq!(resp[2] & 0x80, 0x80);

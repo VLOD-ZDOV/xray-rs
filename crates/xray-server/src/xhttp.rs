@@ -79,6 +79,10 @@ impl Handler {
         self.settings.max_header_bytes
     }
 
+    pub fn h2_params(&self) -> Option<&crate::config::XhttpH2Params> {
+        self.settings.h2_params.as_ref()
+    }
+
     pub fn new(settings: XhttpSettings, vless: Arc<vless::Context>) -> Arc<Self> {
         Arc::new(Self {
             settings,

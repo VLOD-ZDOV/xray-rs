@@ -235,6 +235,69 @@ impl PartialEq for CompiledDomainRegex {
 
 impl Eq for CompiledDomainRegex {}
 
+/// Precompiled `geosite:`/`geoip:`/`ext:` rule for sniffing exclusions.
+#[derive(Clone)]
+pub struct CompiledGeoRule {
+    pub pattern: String,
+    rule: std::sync::Arc<xray_config::RoutingRule>,
+}
+
+impl std::fmt::Debug for CompiledGeoRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledGeoRule")
+            .field("pattern", &self.pattern)
+            .finish()
+    }
+}
+
+impl PartialEq for CompiledGeoRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern
+    }
+}
+
+impl Eq for CompiledGeoRule {}
+
+impl CompiledGeoRule {
+    fn compile(
+        key: &str,
+        pattern: &str,
+        asset_dirs: &[std::path::PathBuf],
+    ) -> Result<Self, String> {
+        let mut rule_obj = serde_json::Map::new();
+        rule_obj.insert("type".to_owned(), serde_json::Value::from("field"));
+        rule_obj.insert(
+            "outboundTag".to_owned(),
+            serde_json::Value::from("__sniff__"),
+        );
+        rule_obj.insert(
+            key.to_owned(),
+            serde_json::Value::Array(vec![serde_json::Value::from(pattern)]),
+        );
+        let synth = serde_json::json!({
+            "outbounds": [{"tag": "__sniff__", "protocol": "freedom"}],
+            "routing": {"rules": [serde_json::Value::Object(rule_obj)]}
+        });
+        let parsed = xray_config::parse_xray_json_with_geodata_dirs(&synth.to_string(), asset_dirs)
+            .map_err(|e| {
+                let messages: Vec<String> =
+                    e.diagnostics.iter().map(|d| format!("{d:?}")).collect();
+                format!("invalid geodata rule {pattern:?}: {}", messages.join("; "))
+            })?;
+        let compiled = parsed
+            .config
+            .routing
+            .rules
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("missing compiled geodata rule for {pattern:?}"))?;
+        Ok(Self {
+            pattern: pattern.to_owned(),
+            rule: std::sync::Arc::new(compiled),
+        })
+    }
+}
+
 /// Precompiled `sniffing.domainsExcluded` rule matching Xray's `geodata.Domain_Substr` default.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExcludedDomainRule {
@@ -244,6 +307,43 @@ pub enum ExcludedDomainRule {
     Substr(String),
     Dotless(String),
     Regexp(CompiledDomainRegex),
+    Geodata(CompiledGeoRule),
+}
+
+/// Precompiled `sniffing.ipsExcluded` rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExcludedIpRule {
+    Cidr {
+        network: std::net::IpAddr,
+        prefix: u8,
+        inverted: bool,
+    },
+    Private {
+        inverted: bool,
+    },
+    Geodata {
+        rule: CompiledGeoRule,
+        inverted: bool,
+    },
+}
+
+impl ExcludedIpRule {
+    pub fn parse_geodata(
+        raw_rule: &str,
+        inverted: bool,
+        asset_dirs: &[std::path::PathBuf],
+    ) -> Result<Self, String> {
+        match CompiledGeoRule::compile("ip", raw_rule, asset_dirs) {
+            Ok(compiled) => Ok(Self::Geodata {
+                rule: compiled,
+                inverted,
+            }),
+            Err(_) if raw_rule.eq_ignore_ascii_case("geoip:private") => {
+                Ok(Self::Private { inverted })
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 impl ExcludedDomainRule {
@@ -274,6 +374,10 @@ impl ExcludedDomainRule {
         Ok(Self::Substr(rule.to_ascii_lowercase()))
     }
 
+    pub fn parse_geodata(rule: &str, asset_dirs: &[std::path::PathBuf]) -> Result<Self, String> {
+        CompiledGeoRule::compile("domain", rule, asset_dirs).map(Self::Geodata)
+    }
+
     fn matches(&self, domain: &str, domain_lower: &mut Option<String>) -> bool {
         fn lower_cached<'a>(domain: &str, cache: &'a mut Option<String>) -> &'a str {
             cache.get_or_insert_with(|| domain.to_ascii_lowercase())
@@ -294,6 +398,10 @@ impl ExcludedDomainRule {
                 !domain.contains('.') && (substr.is_empty() || domain.contains(substr.as_str()))
             }
             Self::Regexp(compiled) => compiled.regex.is_match(domain),
+            Self::Geodata(compiled) => {
+                let d = lower_cached(domain, domain_lower).trim_end_matches('.');
+                compiled.rule.matches_domain(Some(d))
+            }
         }
     }
 }
@@ -308,7 +416,7 @@ pub struct Sniffing {
     pub route_only: bool,
     pub metadata_only: bool,
     pub domains_excluded: std::sync::Arc<Vec<ExcludedDomainRule>>,
-    pub ips_excluded: std::sync::Arc<Vec<(std::net::IpAddr, u8, bool)>>,
+    pub ips_excluded: std::sync::Arc<Vec<ExcludedIpRule>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,29 +449,39 @@ impl Sniffing {
                 .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
             ip => ip,
         };
-        self.ips_excluded.iter().any(|(network, prefix, inverted)| {
-            let matched = match (ip, network) {
-                (std::net::IpAddr::V4(address), std::net::IpAddr::V4(network)) => {
-                    let bits = u32::from(*network);
-                    let mask = if *prefix == 0 {
-                        0
-                    } else {
-                        u32::MAX << (32 - u32::from(*prefix))
-                    };
-                    u32::from(address) & mask == bits & mask
-                }
-                (std::net::IpAddr::V6(address), std::net::IpAddr::V6(network)) => {
-                    let bits = u128::from(*network);
-                    let mask = if *prefix == 0 {
-                        0
-                    } else {
-                        u128::MAX << (128 - u32::from(*prefix))
-                    };
-                    u128::from(address) & mask == bits & mask
-                }
-                _ => false,
-            };
-            matched != *inverted
+        self.ips_excluded.iter().any(|rule| match rule {
+            ExcludedIpRule::Cidr {
+                network,
+                prefix,
+                inverted,
+            } => {
+                let matched = match (ip, network) {
+                    (std::net::IpAddr::V4(address), std::net::IpAddr::V4(network)) => {
+                        let bits = u32::from(*network);
+                        let mask = if *prefix == 0 {
+                            0
+                        } else {
+                            u32::MAX << (32 - u32::from(*prefix))
+                        };
+                        u32::from(address) & mask == bits & mask
+                    }
+                    (std::net::IpAddr::V6(address), std::net::IpAddr::V6(network)) => {
+                        let bits = u128::from(*network);
+                        let mask = if *prefix == 0 {
+                            0
+                        } else {
+                            u128::MAX << (128 - u32::from(*prefix))
+                        };
+                        u128::from(address) & mask == bits & mask
+                    }
+                    _ => false,
+                };
+                matched != *inverted
+            }
+            ExcludedIpRule::Private { inverted } => is_private(ip) != *inverted,
+            ExcludedIpRule::Geodata { rule, inverted } => {
+                rule.rule.matches_ip(Some(&ip)) != *inverted
+            }
         })
     }
 
@@ -1970,8 +2088,16 @@ mod tests {
                 ExcludedDomainRule::parse("plain-substring").unwrap(),
             ]),
             ips_excluded: std::sync::Arc::new(vec![
-                ("10.0.0.0".parse().unwrap(), 8, false),
-                ("2001:db8::".parse().unwrap(), 32, false),
+                ExcludedIpRule::Cidr {
+                    network: "10.0.0.0".parse().unwrap(),
+                    prefix: 8,
+                    inverted: false,
+                },
+                ExcludedIpRule::Cidr {
+                    network: "2001:db8::".parse().unwrap(),
+                    prefix: 32,
+                    inverted: false,
+                },
             ]),
             ..Default::default()
         };
@@ -1993,7 +2119,11 @@ mod tests {
         assert!(!sniffing.is_ip_excluded("2001:db9::1".parse().unwrap()));
         // "!" inverts the rule, as geodata's reverse match.
         let inverted = Sniffing {
-            ips_excluded: std::sync::Arc::new(vec![("192.0.2.0".parse().unwrap(), 24, true)]),
+            ips_excluded: std::sync::Arc::new(vec![ExcludedIpRule::Cidr {
+                network: "192.0.2.0".parse().unwrap(),
+                prefix: 24,
+                inverted: true,
+            }]),
             ..Default::default()
         };
         assert!(inverted.is_ip_excluded("198.51.100.1".parse().unwrap()));

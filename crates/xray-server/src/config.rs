@@ -417,6 +417,19 @@ pub struct XhttpSettings {
     pub response_headers: Vec<(HeaderName, HeaderValue)>,
     /// `serverMaxHeaderBytes`, Go's http.Server MaxHeaderBytes.
     pub max_header_bytes: usize,
+    /// `h2Params`, mapped onto hyper's HTTP/2 server builder.
+    pub h2_params: Option<XhttpH2Params>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XhttpH2Params {
+    pub max_concurrent_streams: Option<u32>,
+    pub max_read_frame_size: Option<u32>,
+    pub initial_connection_window_size: Option<u32>,
+    pub initial_stream_window_size: Option<u32>,
+    pub keep_alive_interval: Option<std::time::Duration>,
+    pub keep_alive_timeout: Option<std::time::Duration>,
+    pub max_header_list_size: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3322,9 +3335,9 @@ fn parse_sniffing(item: &Value, tag: &str) -> Result<crate::vless::Sniffing, Str
                 || rule.starts_with("ext-domain:")
                 || rule.starts_with("ext-site:")
             {
-                crate::log::warn!(
-                    "inbound {tag:?}: sniffing.domainsExcluded geodata rule {rule:?} is not supported yet, ignored"
-                );
+                let compiled = crate::vless::ExcludedDomainRule::parse_geodata(rule, &asset_dirs())
+                    .map_err(|e| format!("inbound {tag:?}: {e}"))?;
+                excluded.push(compiled);
                 continue;
             }
             let compiled = crate::vless::ExcludedDomainRule::parse(rule)
@@ -3354,9 +3367,10 @@ fn parse_sniffing(item: &Value, tag: &str) -> Result<crate::vless::Sniffing, Str
             }
             if rule.starts_with("geoip:") || rule.starts_with("ext:") || rule.starts_with("ext-ip:")
             {
-                crate::log::warn!(
-                    "inbound {tag:?}: sniffing.ipsExcluded geodata rule {rule:?} is not supported yet, ignored"
-                );
+                let compiled =
+                    crate::vless::ExcludedIpRule::parse_geodata(rule, inverted, &asset_dirs())
+                        .map_err(|e| format!("inbound {tag:?}: {e}"))?;
+                excluded.push(compiled);
                 continue;
             }
             let (address, prefix) = rule.split_once('/').unwrap_or((rule, ""));
@@ -3389,7 +3403,11 @@ fn parse_sniffing(item: &Value, tag: &str) -> Result<crate::vless::Sniffing, Str
                         format!("inbound {tag:?}: invalid CIDR prefix in sniffing.ipsExcluded")
                     })?
             };
-            excluded.push((ip, prefix as u8, inverted));
+            excluded.push(crate::vless::ExcludedIpRule::Cidr {
+                network: ip,
+                prefix: prefix as u8,
+                inverted,
+            });
         }
         sniffing.ips_excluded = std::sync::Arc::new(excluded);
     }
@@ -3866,9 +3884,10 @@ fn parse_xhttp(x: &Value) -> Result<XhttpSettings, String> {
     let stream_up_secs = parse_range(x.get("scStreamUpServerSecs"))
         .filter(|r| r.1 > 0)
         .map_or((20, 80), |(a, b)| (a as u64, b as u64));
-    if x.get("h2Params").is_some_and(|v| !v.is_null()) {
-        crate::log::warn!("xhttpSettings.h2Params is ignored");
-    }
+    let h2_params = match x.get("h2Params").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_h2_params(v)?),
+        None => None,
+    };
     let max_each_post = parse_range(x.get("scMaxEachPostBytes"))
         .filter(|r| r.1 > 0)
         .map_or(1_000_000, |r| r.1);
@@ -3919,7 +3938,146 @@ fn parse_xhttp(x: &Value) -> Result<XhttpSettings, String> {
             .and_then(Value::as_i64)
             .filter(|n| *n > 0)
             .unwrap_or(8192) as usize,
+        h2_params,
     })
+}
+
+fn parse_go_duration_val(val: &Value, key: &str) -> Result<Option<std::time::Duration>, String> {
+    match val {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let ns = n
+                .as_i64()
+                .ok_or_else(|| format!("xhttpSettings.h2Params.{key}: invalid duration number"))?;
+            if ns <= 0 {
+                Ok(None)
+            } else {
+                Ok(Some(std::time::Duration::from_nanos(ns as u64)))
+            }
+        }
+        Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() || s == "0" {
+                return Ok(None);
+            }
+            let mut rest = s;
+            let mut total_ns: u128 = 0;
+            while !rest.is_empty() {
+                let num_end = rest
+                    .find(|c: char| !c.is_ascii_digit() && c != '.')
+                    .ok_or_else(|| {
+                        format!("xhttpSettings.h2Params.{key}: missing unit in {s:?}")
+                    })?;
+                let num: f64 = rest[..num_end]
+                    .parse()
+                    .map_err(|_| format!("xhttpSettings.h2Params.{key}: invalid duration {s:?}"))?;
+                let after = &rest[num_end..];
+                let unit_end = after
+                    .find(|c: char| c.is_ascii_digit() || c == '.')
+                    .unwrap_or(after.len());
+                let unit = &after[..unit_end];
+                let scale_ns: f64 = match unit {
+                    "ns" => 1.0,
+                    "us" | "µs" | "μs" => 1_000.0,
+                    "ms" => 1_000_000.0,
+                    "s" => 1_000_000_000.0,
+                    "m" => 60.0 * 1_000_000_000.0,
+                    "h" => 3600.0 * 1_000_000_000.0,
+                    _ => {
+                        return Err(format!(
+                            "xhttpSettings.h2Params.{key}: unknown unit {unit:?}"
+                        ))
+                    }
+                };
+                if num < 0.0 || !num.is_finite() {
+                    return Err(format!(
+                        "xhttpSettings.h2Params.{key}: invalid duration {s:?}"
+                    ));
+                }
+                total_ns = total_ns.saturating_add((num * scale_ns) as u128);
+                rest = &after[unit_end..];
+            }
+            if total_ns == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(std::time::Duration::from_nanos(
+                    u64::try_from(total_ns).unwrap_or(u64::MAX),
+                )))
+            }
+        }
+        other => Err(format!(
+            "xhttpSettings.h2Params.{key}: invalid duration value {other:?}"
+        )),
+    }
+}
+
+fn parse_h2_params(val: &Value) -> Result<XhttpH2Params, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "xhttpSettings.h2Params must be a JSON object".to_string())?;
+    let mut out = XhttpH2Params::default();
+    let u32_pos = |v: &Value, k: &str| -> Result<Option<u32>, String> {
+        let Some(n) = v.as_i64() else {
+            return Err(format!("xhttpSettings.h2Params.{k}: must be an integer"));
+        };
+        if n <= 0 {
+            return Ok(None);
+        }
+        u32::try_from(n)
+            .map(Some)
+            .map_err(|_| format!("xhttpSettings.h2Params.{k}: out of range"))
+    };
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        match k.to_ascii_lowercase().as_str() {
+            "maxconcurrentstreams" => out.max_concurrent_streams = u32_pos(v, k)?,
+            "maxreadframesize" => {
+                if let Some(sz) = u32_pos(v, k)? {
+                    if !(16_384..=16_777_215).contains(&sz) {
+                        return Err(format!(
+                            "xhttpSettings.h2Params.{k}: must be within 16384..=16777215"
+                        ));
+                    }
+                    out.max_read_frame_size = Some(sz);
+                }
+            }
+            "maxuploadbufferperconnection" => {
+                out.initial_connection_window_size = u32_pos(v, k)?;
+            }
+            "maxuploadbufferperstream" => {
+                out.initial_stream_window_size = u32_pos(v, k)?;
+            }
+            "sendpingtimeout" | "readidletimeout" => {
+                out.keep_alive_interval = parse_go_duration_val(v, k)?;
+            }
+            "pingtimeout" => {
+                let d = parse_go_duration_val(v, k)?;
+                out.keep_alive_timeout = d;
+                if out.keep_alive_interval.is_none() {
+                    out.keep_alive_interval = d;
+                }
+            }
+            "maxheaderlistsize" | "maxdecoderheadertablesize" | "maxencoderheadertablesize" => {
+                if k.eq_ignore_ascii_case("maxheaderlistsize") {
+                    out.max_header_list_size = u32_pos(v, k)?;
+                } else {
+                    let _ = u32_pos(v, k)?;
+                }
+            }
+            "maxhandlers"
+            | "idleconnectiontimeout"
+            | "writedataload"
+            | "permitprohibitedcipher" => {
+                // Valid Go HTTP2Config keys accepted cleanly without warning.
+            }
+            _ => {
+                crate::log::warn!("unknown field xhttpSettings.h2Params.{k} ignored");
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse_ws(settings: &Value) -> Result<crate::ws::WsSettings, String> {
@@ -5548,5 +5706,111 @@ mod tests {
             }
             other => panic!("expected fakedns policy server, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_sniffing_geoip_private_and_rejects_bad_geodata() {
+        let cfg = parse(
+            r#"{
+                "inbounds": [
+                    {
+                        "tag": "tproxy",
+                        "port": 12345,
+                        "protocol": "dokodemo-door",
+                        "settings": {"network": "tcp"},
+                        "sniffing": {
+                            "enabled": true,
+                            "destOverride": ["http", "tls"],
+                            "ipsExcluded": ["geoip:private"]
+                        }
+                    },
+                    {
+                        "tag": "tproxy-inv",
+                        "port": 12346,
+                        "protocol": "dokodemo-door",
+                        "settings": {"network": "tcp"},
+                        "sniffing": {
+                            "enabled": true,
+                            "destOverride": ["http", "tls"],
+                            "ipsExcluded": ["!198.51.100.0/24"]
+                        }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let sniffing = &cfg.inbounds[0].sniffing;
+        assert!(sniffing.is_ip_excluded("127.0.0.1".parse().unwrap()));
+        assert!(sniffing.is_ip_excluded("192.168.1.1".parse().unwrap()));
+
+        let inverted = &cfg.inbounds[1].sniffing;
+        assert!(!inverted.is_ip_excluded("198.51.100.5".parse().unwrap()));
+        assert!(inverted.is_ip_excluded("203.0.113.5".parse().unwrap()));
+
+        assert!(parse(
+            r#"{
+                "inbounds": [{
+                    "tag": "tproxy",
+                    "port": 12345,
+                    "protocol": "dokodemo-door",
+                    "settings": {"network": "tcp"},
+                    "sniffing": {
+                        "enabled": true,
+                        "domainsExcluded": ["ext:missing-file.dat:cn"]
+                    }
+                }]
+            }"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_xhttp_h2_params_and_validates_fields() {
+        let cfg = parse(
+            r#"{
+                "inbounds": [{
+                    "tag": "xhttp-in",
+                    "port": 443,
+                    "protocol": "vless",
+                    "settings": {"clients": [{"id": "00000000-0000-0000-0000-000000000000"}], "decryption": "none"},
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "xhttpSettings": {
+                            "path": "/x",
+                            "h2Params": {
+                                "MaxConcurrentStreams": 256,
+                                "MaxReadFrameSize": 65536,
+                                "MaxUploadBufferPerConnection": 8388608,
+                                "MaxUploadBufferPerStream": 2097152,
+                                "SendPingTimeout": "15s",
+                                "PingTimeout": "30s",
+                                "MaxHeaderListSize": 16384
+                            }
+                        }
+                    }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let InboundTransport::Xhttp(xhttp) = &cfg.inbounds[0].transport else {
+            panic!("expected xhttp transport");
+        };
+        let params = xhttp.h2_params.as_ref().expect("h2_params parsed");
+        assert_eq!(params.max_concurrent_streams, Some(256));
+        assert_eq!(params.max_read_frame_size, Some(65536));
+        assert_eq!(params.initial_connection_window_size, Some(8_388_608));
+        assert_eq!(params.initial_stream_window_size, Some(2_097_152));
+        assert_eq!(
+            params.keep_alive_interval,
+            Some(std::time::Duration::from_secs(15))
+        );
+        assert_eq!(
+            params.keep_alive_timeout,
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(params.max_header_list_size, Some(16384));
+
+        assert!(parse_h2_params(&serde_json::json!({"MaxReadFrameSize": 100})).is_err());
+        assert!(parse_h2_params(&serde_json::json!("not-an-object")).is_err());
     }
 }

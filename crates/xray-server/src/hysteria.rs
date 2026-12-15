@@ -344,18 +344,16 @@ pub async fn start(
                 quinn::congestion::NewRenoConfig::default(),
             ));
         }
-        congestion => {
-            if matches!(
-                congestion,
-                Some(
-                    xray_config::QuicCongestion::Brutal | xray_config::QuicCongestion::ForceBrutal
-                )
-            ) && params.is_some_and(|p| p.brutal_up_bytes_per_sec > 0)
-            {
-                crate::log::warn(
-                    "hysteria: Brutal congestion is not supported yet on the server, BBR is used",
-                );
-            }
+        Some(xray_config::QuicCongestion::Brutal | xray_config::QuicCongestion::ForceBrutal)
+            if params.is_some_and(|p| p.brutal_up_bytes_per_sec > 0) =>
+        {
+            let p = params.unwrap();
+            transport.congestion_controller_factory(xray_transport::brutal_controller_factory(
+                p.brutal_up_bytes_per_sec,
+                p.brutal_disable_loss_compensation,
+            ));
+        }
+        _ => {
             transport
                 .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         }

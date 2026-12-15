@@ -444,6 +444,25 @@ fn startup_controller(now: Instant, mtu: u16) -> Box<dyn Controller> {
     Arc::new(reno).build(now, mtu)
 }
 
+struct BrutalFactory(BrutalRate);
+
+impl ControllerFactory for BrutalFactory {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Brutal::new(self.0, now, current_mtu))
+    }
+}
+
+/// Congestion controller factory wrapping Xray's Brutal sender for server QUIC endpoints.
+pub fn brutal_controller_factory(
+    bytes_per_second: u64,
+    disable_loss_compensation: bool,
+) -> Arc<dyn ControllerFactory + Send + Sync> {
+    Arc::new(BrutalFactory(BrutalRate {
+        bytes_per_second,
+        disable_loss_compensation,
+    }))
+}
+
 /// quic-go's default sender for a connection that keeps it: Xray's
 /// `congestion: reno`. quinn's own NewReno starts at 10 packets, which is a
 /// slower start than Xray's and gives a ChromeParrot handshake other packet

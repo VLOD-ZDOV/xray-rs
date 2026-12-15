@@ -33,6 +33,7 @@ pub struct MasqueOutbound {
     pub headers: HashMap<String, String>,
     pub tls_config: TlsClientConfig,
     pub alpn: Vec<String>,
+    pub remote_dns: Vec<SocketAddr>,
     client: Mutex<Option<Client>>,
 }
 
@@ -125,7 +126,7 @@ impl MasqueOutbound {
             _ => return Err(err("MASQUE: \"port\" is not set")),
         };
 
-        let remote_dns = match settings.get("remoteDNS") {
+        let remote_dns_raw = match settings.get("remoteDNS") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items
                 .iter()
@@ -136,14 +137,14 @@ impl MasqueOutbound {
                 .collect::<Result<Vec<_>, _>>()?,
             Some(_) => return Err("MASQUE: \"remoteDNS\" must be an array".into()),
         };
-        for server in &remote_dns {
+        let mut remote_dns = Vec::with_capacity(remote_dns_raw.len());
+        for server in &remote_dns_raw {
             if !is_netip_addr(server) {
                 return Err(format!("MASQUE: invalid \"remoteDNS\" {server}"));
             }
-        }
-        if !remote_dns.is_empty() {
-            // The server outbound resolves targets with the system resolver.
-            crate::log::warn!("MASQUE: \"remoteDNS\" is not used by this outbound and is ignored");
+            if let Ok(ip) = server.split('%').next().unwrap_or(server).parse::<IpAddr>() {
+                remote_dns.push(SocketAddr::new(ip, 53));
+            }
         }
 
         let stream = outbound.get("streamSettings").unwrap_or(&Value::Null);
@@ -288,17 +289,27 @@ impl MasqueOutbound {
             headers,
             tls_config,
             alpn,
+            remote_dns,
             client: Mutex::new(None),
         })
     }
 
-    pub async fn connect(&self, host: &Host, port: u16) -> io::Result<TcpStream> {
-        let client = self.get_client().await?;
-        let addrs = resolve_all(host, port).await?;
-        let target = addrs
+    async fn resolve_target(&self, host: &Host, port: u16) -> io::Result<SocketAddr> {
+        let addrs = match host {
+            Host::Domain(domain) if !self.remote_dns.is_empty() => {
+                resolve_via_remote_dns(&self.remote_dns, domain, port).await?
+            }
+            _ => resolve_all(host, port).await?,
+        };
+        addrs
             .into_iter()
             .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "could not resolve host"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "could not resolve host"))
+    }
+
+    pub async fn connect(&self, host: &Host, port: u16) -> io::Result<TcpStream> {
+        let client = self.get_client().await?;
+        let target = self.resolve_target(host, port).await?;
         client.connect(target).await.map_err(crate::wg::to_io)
     }
 
@@ -308,11 +319,7 @@ impl MasqueOutbound {
     }
 
     pub async fn udp_target(&self, host: &Host, port: u16) -> io::Result<SocketAddr> {
-        let addrs = resolve_all(host, port).await?;
-        addrs
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "could not resolve host"))
+        self.resolve_target(host, port).await
     }
 
     pub async fn send_to(&self, bytes: &[u8], target: SocketAddr) -> io::Result<()> {
@@ -672,5 +679,173 @@ impl MasqueOutbound {
             assigned_ip
         );
         Ok(client)
+    }
+}
+
+fn build_dns_query(id: u16, domain: &str, qtype: u16) -> io::Result<Vec<u8>> {
+    let mut pkt = Vec::with_capacity(32 + domain.len());
+    pkt.extend_from_slice(&id.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&[0; 6]);
+    for label in domain
+        .trim_end_matches('.')
+        .split('.')
+        .filter(|s| !s.is_empty())
+    {
+        if label.len() > 63 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS label exceeds 63 bytes",
+            ));
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+    Ok(pkt)
+}
+
+fn skip_dns_name(pkt: &[u8], mut offset: usize) -> Option<usize> {
+    let mut hops = 0usize;
+    loop {
+        if offset >= pkt.len() || hops > 64 {
+            return None;
+        }
+        let b = pkt[offset];
+        if b == 0 {
+            return Some(offset + 1);
+        }
+        if b & 0xC0 == 0xC0 {
+            return (offset + 2 <= pkt.len()).then_some(offset + 2);
+        }
+        offset += 1 + usize::from(b);
+        hops += 1;
+    }
+}
+
+fn parse_dns_ip_answers(pkt: &[u8], expected_id: u16, port: u16) -> Vec<SocketAddr> {
+    if pkt.len() < 12 || u16::from_be_bytes([pkt[0], pkt[1]]) != expected_id {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
+    let mut off = 12;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(pkt, off) else {
+            return Vec::new();
+        };
+        off = next + 4;
+        if off > pkt.len() {
+            return Vec::new();
+        }
+    }
+    let mut addrs = Vec::new();
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(pkt, off) else {
+            break;
+        };
+        off = next;
+        if off + 10 > pkt.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]));
+        off += 10;
+        if off + rdlen > pkt.len() {
+            break;
+        }
+        if rclass == 1 && rtype == 1 && rdlen == 4 {
+            let ip = std::net::Ipv4Addr::new(pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]);
+            addrs.push(SocketAddr::new(IpAddr::V4(ip), port));
+        } else if rclass == 1 && rtype == 28 && rdlen == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&pkt[off..off + 16]);
+            addrs.push(SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::from(octets)),
+                port,
+            ));
+        }
+        off += rdlen;
+    }
+    addrs
+}
+
+async fn resolve_via_remote_dns(
+    servers: &[SocketAddr],
+    domain: &str,
+    port: u16,
+) -> io::Result<Vec<SocketAddr>> {
+    let mut last_err = io::Error::new(io::ErrorKind::NotFound, "could not resolve host");
+    for &server in servers {
+        let bind_addr: SocketAddr = if server.is_ipv4() {
+            ([0, 0, 0, 0], 0).into()
+        } else {
+            ([0u16; 8], 0).into()
+        };
+        let Ok(sock) = tokio::net::UdpSocket::bind(bind_addr).await else {
+            continue;
+        };
+        if sock.connect(server).await.is_err() {
+            continue;
+        }
+        for (idx, qtype) in [(0u16, 1u16), (1u16, 28u16)] {
+            let id = 0x5100u16.wrapping_add(idx);
+            let Ok(query) = build_dns_query(id, domain, qtype) else {
+                continue;
+            };
+            if sock.send(&query).await.is_err() {
+                continue;
+            }
+            let mut buf = [0u8; 1024];
+            match tokio::time::timeout(std::time::Duration::from_secs(3), sock.recv(&mut buf)).await
+            {
+                Ok(Ok(n)) => {
+                    let addrs = parse_dns_ip_answers(&buf[..n], id, port);
+                    if !addrs.is_empty() {
+                        return Ok(addrs);
+                    }
+                }
+                Ok(Err(e)) => last_err = e,
+                Err(_) => {
+                    last_err = io::Error::new(io::ErrorKind::TimedOut, "remoteDNS query timed out")
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolves_domain_via_remote_dns_server() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            if let Ok((n, from)) = server.recv_from(&mut buf).await {
+                let mut resp = buf[..n].to_vec();
+                resp[2] = 0x81;
+                resp[3] = 0x80;
+                resp[6] = 0;
+                resp[7] = 1;
+                resp.extend_from_slice(&[
+                    0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 203, 0, 113, 42,
+                ]);
+                let _ = server.send_to(&resp, from).await;
+            }
+        });
+
+        let addrs = resolve_via_remote_dns(&[addr], "example.com", 443)
+            .await
+            .unwrap();
+        assert_eq!(addrs, vec!["203.0.113.42:443".parse().unwrap()]);
+        task.abort();
     }
 }

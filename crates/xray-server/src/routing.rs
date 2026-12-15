@@ -1900,7 +1900,7 @@ impl Router {
                     Action::Shadowsocks(Arc::new(ShadowsocksOutbound::parse(&tag, outbound)?))
                 }
                 "http" => Action::Http(Arc::new(HttpOutbound::parse(&tag, outbound)?)),
-                "dns" => Action::Dns(Arc::new(DnsOutbound::parse(&tag, outbound)?)),
+                "dns" => Action::Dns(Arc::new(DnsOutbound::parse(&tag, outbound, asset_dirs)?)),
                 "masque" => Action::Masque(Arc::new(
                     crate::masque_outbound::MasqueOutbound::parse(&tag, outbound)?,
                 )),
