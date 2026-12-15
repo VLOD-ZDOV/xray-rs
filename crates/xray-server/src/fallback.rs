@@ -249,6 +249,12 @@ where
             Box::new(stream)
         }
         FallbackDest::Unix(path) => Box::new(connect_unix(path).await?),
+        FallbackDest::ServeWsNone => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "serve-ws-none fallback cannot be dialed",
+            ));
+        }
     };
     write_proxy_header_with_local(&mut dest, fallback.xver, peer, inbound_port, local_addr).await?;
     dest.write_all(&early).await?;

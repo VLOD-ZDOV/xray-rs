@@ -16,6 +16,7 @@ use xray_transport::header_custom::{
     server_handshake, CustomArg, CustomExpr, CustomItem, HeaderCustomTcpConfig,
 };
 use xray_transport::sudoku::{SudokuConfig, SudokuStream};
+use xray_transport::xmc::{XmcConfig, XmcProfile};
 use xray_transport::{BoxedTransportStream, TransportStream};
 
 pub enum TcpMask {
@@ -24,6 +25,7 @@ pub enum TcpMask {
         errors: Vec<Vec<CustomItem>>,
     },
     Sudoku(SudokuConfig),
+    Xmc(XmcConfig),
 }
 
 // Only the kind: the settings carry a password.
@@ -32,6 +34,7 @@ impl std::fmt::Debug for TcpMask {
         f.write_str(match self {
             Self::HeaderCustom { .. } => "header-custom",
             Self::Sudoku(_) => "sudoku",
+            Self::Xmc(_) => "xmc",
         })
     }
 }
@@ -48,7 +51,7 @@ pub fn parse(stream: &Value) -> Result<Option<Arc<Vec<TcpMask>>>, String> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        if kind != "header-custom" && kind != "sudoku" {
+        if kind != "header-custom" && kind != "sudoku" && kind != "xmc" {
             continue;
         }
         // The upstream parser reads one mask at a time into its model.
@@ -82,6 +85,20 @@ pub fn parse(stream: &Value) -> Result<Option<Arc<Vec<TcpMask>>>, String> {
                 .check()
                 .map_err(|e| format!("finalmask.tcp sudoku: {e}"))?;
             out.push(TcpMask::Sudoku(config));
+        } else if let Some(mask) = &parsed.tcp_xmc {
+            let profiles = mask
+                .profiles
+                .iter()
+                .map(|p| XmcProfile {
+                    username: p.username.clone(),
+                    uuid: p.uuid,
+                    textures_value: p.textures_value.clone(),
+                    textures_signature: p.textures_signature.clone(),
+                })
+                .collect();
+            let config = XmcConfig::new(mask.hostname.clone(), profiles, mask.password.as_str())
+                .map_err(|e| format!("finalmask.tcp xmc: {e}"))?;
+            out.push(TcpMask::Xmc(config));
         }
     }
     Ok((!out.is_empty()).then(|| Arc::new(out)))
@@ -132,21 +149,25 @@ pub fn apply_outbound(
     let Some(masks) = parse(stream)? else {
         return Ok(dialer);
     };
-    let mut seen_sudoku = false;
+    let mut seen_wire_mask = false;
     for mask in masks.iter() {
         match mask {
             TcpMask::HeaderCustom { config, .. } => {
-                if seen_sudoku {
+                if seen_wire_mask {
                     return Err(
-                        "finalmask.tcp: header-custom after sudoku is not supported yet on outbounds"
+                        "finalmask.tcp: header-custom after sudoku/xmc is not supported yet on outbounds"
                             .into(),
                     );
                 }
                 dialer = dialer.with_tcp_header_custom(Arc::new(config.clone()));
             }
             TcpMask::Sudoku(config) => {
-                seen_sudoku = true;
+                seen_wire_mask = true;
                 dialer = dialer.with_tcp_sudoku(Arc::new(config.clone()));
+            }
+            TcpMask::Xmc(config) => {
+                seen_wire_mask = true;
+                dialer = dialer.with_tcp_xmc(Arc::new(config.clone()));
             }
         }
     }
@@ -172,6 +193,12 @@ where
             }
             TcpMask::Sudoku(config) => {
                 stream = Box::new(SudokuStream::server(stream, config)?);
+            }
+            TcpMask::Xmc(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "finalmask.tcp xmc is outbound-only",
+                ));
             }
         }
     }
@@ -224,5 +251,37 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> TransportStream for Carrier<S> {
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
         AsyncWrite::poll_write(self, cx, input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_outbound_xmc_mask() {
+        let stream = json!({
+            "network": "raw",
+            "security": "tls",
+            "tlsSettings": {"serverName": "server.example"},
+            "finalmask": {
+                "tcp": [{
+                    "type": "xmc",
+                    "settings": {
+                        "hostname": "mc.example.com",
+                        "password": "secret",
+                        "profiles": [{
+                            "username": "Steve_1",
+                            "uuid": "00010203-0405-0607-0809-0a0b0c0d0e0f",
+                            "texturesValue": "dGV4dHVyZXM=",
+                            "texturesSignature": "c2lnbmF0dXJl"
+                        }]
+                    }
+                }]
+            }
+        });
+        let masks = parse(&stream).unwrap().unwrap();
+        assert_eq!(masks.len(), 1);
+        assert!(matches!(masks[0], TcpMask::Xmc(_)));
     }
 }

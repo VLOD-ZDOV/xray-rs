@@ -689,19 +689,14 @@ impl VlessOutbound {
         vision: bool,
     ) -> io::Result<VlessResponseStream<VisionTransportStream>> {
         if let Some(ref xdrive_cfg) = self.xdrive {
-            let carrier = timeout(CONNECT_TIMEOUT, async {
-                let stream = crate::xdrive::dial(xdrive_cfg).await?;
-                let base: BoxedTransportStream =
-                    Box::new(crate::outbound_transport::TransportStreamWrapper(stream));
-                Ok::<BoxedTransportStream, io::Error>(base)
-            })
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("connect to vless outbound {:?} timed out", self.tag),
-                )
-            })??;
+            let carrier = timeout(CONNECT_TIMEOUT, crate::xdrive::dial(xdrive_cfg))
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("connect to vless outbound {:?} timed out", self.tag),
+                    )
+                })??;
 
             let carrier = if let Some(ref enc) = self.encryption {
                 let enc_stream = enc

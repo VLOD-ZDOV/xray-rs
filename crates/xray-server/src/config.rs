@@ -218,6 +218,7 @@ pub enum FallbackDest {
     Tcp(crate::vless::Host, u16),
     /// A socket path; `@name` is abstract and `@@name` abstract padded like Xray.
     Unix(String),
+    ServeWsNone,
 }
 
 impl std::fmt::Display for FallbackDest {
@@ -232,6 +233,7 @@ impl std::fmt::Display for FallbackDest {
             }
             FallbackDest::Tcp(crate::vless::Host::Domain(d), port) => write!(f, "{d}:{port}"),
             FallbackDest::Unix(path) => write!(f, "{path}"),
+            FallbackDest::ServeWsNone => write!(f, "serve-ws-none"),
         }
     }
 }
@@ -1649,11 +1651,21 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
         None
     };
 
+    if let Some(value) = item.get("listen") {
+        if !value.is_null() && value.as_str().is_none() {
+            return Err(format!("inbound {tag:?}: listen must be a string"));
+        }
+    }
+    let listen = str_field(item, "listen").to_owned();
+    let is_unix_listen = !is_xdrive && (listen.starts_with('/') || listen.starts_with('@'));
+    if is_unix_listen && cfg!(not(unix)) {
+        return Err("unix socket listen is not supported".into());
+    }
     let ports = inbound_port_list(item)?;
     if is_xdrive && ports.as_ref().is_some_and(|ports| ports.len() > 1) {
         return Err("the xdrive transport can only listen on one port".into());
     }
-    let port = if is_xdrive {
+    let port = if is_xdrive || is_unix_listen {
         parse_port(item.get("port")).unwrap_or(0)
     } else if let Some(ports) = &ports {
         ports
@@ -1662,18 +1674,6 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
             .ok_or_else(|| "invalid or missing port".to_owned())?
     } else {
         return Err("invalid or missing port".into());
-    };
-    if let Some(value) = item.get("listen") {
-        if !value.is_null() && value.as_str().is_none() {
-            return Err(format!("inbound {tag:?}: listen must be a string"));
-        }
-    }
-    let listen = match str_field(item, "listen") {
-        "" => String::new(),
-        addr if !is_xdrive && (addr.starts_with('/') || addr.starts_with('@')) => {
-            return Err("unix socket listen is not supported".into());
-        }
-        addr => addr.to_owned(),
     };
 
     let settings = item.get("settings").unwrap_or(&Value::Null);
@@ -1984,13 +1984,7 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
     } else {
         "VLESS"
     };
-    for (i, fb) in array(settings, "fallbacks").iter().enumerate() {
-        if str_field(fb, "dest") == "serve-ws-none" {
-            crate::log::warn!(
-                "inbound {tag:?}: fallback {i} skipped: serve-ws-none is not supported"
-            );
-            continue;
-        }
+    for fb in array(settings, "fallbacks") {
         fallbacks.push(parse_fallback(fb).map_err(|e| format!("{fallback_owner} fallbacks: {e}"))?);
     }
 
@@ -2986,38 +2980,38 @@ fn merge_system_hosts_text(dns: &mut xray_config::DnsConfig, text: &str) {
 // `dns` fields as Xray's DNSConfig and NameServerConfig name them, and whether
 // this core implements them. Go's JSON decoding matches keys case-insensitively
 // and drops unknown ones, so Xray starts with fields it does not know.
-const DNS_FIELDS: &[(&str, bool)] = &[
-    ("servers", true),
-    ("hosts", true),
-    ("clientIp", true),
-    ("tag", true),
-    ("queryStrategy", true),
-    ("disableCache", true),
-    ("serveStale", true),
-    ("serveExpiredTTL", true),
-    ("disableFallback", true),
-    ("disableFallbackIfMatch", true),
-    ("enableParallelQuery", true),
-    ("script", true),
-    ("useSystemHosts", true),
+const DNS_FIELDS: &[&str] = &[
+    "servers",
+    "hosts",
+    "clientIp",
+    "tag",
+    "queryStrategy",
+    "disableCache",
+    "serveStale",
+    "serveExpiredTTL",
+    "disableFallback",
+    "disableFallbackIfMatch",
+    "enableParallelQuery",
+    "script",
+    "useSystemHosts",
 ];
-const DNS_SERVER_FIELDS: &[(&str, bool)] = &[
-    ("address", true),
-    ("port", true),
-    ("domains", true),
-    ("expectedIPs", true),
-    ("expectIPs", true),
-    ("unexpectedIPs", true),
-    ("tag", true),
-    ("timeoutMs", true),
-    ("skipFallback", true),
-    ("queryStrategy", true),
-    ("finalQuery", true),
-    ("clientIp", true),
-    ("id", true),
-    ("disableCache", true),
-    ("serveStale", true),
-    ("serveExpiredTTL", true),
+const DNS_SERVER_FIELDS: &[&str] = &[
+    "address",
+    "port",
+    "domains",
+    "expectedIPs",
+    "expectIPs",
+    "unexpectedIPs",
+    "tag",
+    "timeoutMs",
+    "skipFallback",
+    "queryStrategy",
+    "finalQuery",
+    "clientIp",
+    "id",
+    "disableCache",
+    "serveStale",
+    "serveExpiredTTL",
 ];
 const DNS_QUERY_STRATEGIES: &[&str] = &[
     "useip",
@@ -3051,21 +3045,15 @@ const DNS_QUERY_STRATEGIES: &[&str] = &[
 /// keys are matched case-insensitively, unknown and unimplemented fields are
 /// dropped with a warning, and an unknown `queryStrategy` becomes UseIP.
 fn xray_dns_section(section: &Value) -> Value {
-    fn keep(object: &Value, fields: &[(&str, bool)], path: &str) -> Value {
+    fn keep(object: &Value, fields: &[&str], path: &str) -> Value {
         let Value::Object(map) = object else {
             return object.clone();
         };
         let mut out = serde_json::Map::new();
         for (key, value) in map {
-            match fields
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(key))
-            {
-                Some((name, true)) => {
+            match fields.iter().find(|name| name.eq_ignore_ascii_case(key)) {
+                Some(name) => {
                     out.insert((*name).to_owned(), value.clone());
-                }
-                Some((name, false)) => {
-                    crate::log::warn!("{path}.{name} is not supported yet, ignored");
                 }
                 None => crate::log::warn!("unknown field {path}.{key} ignored"),
             }
@@ -3464,6 +3452,7 @@ pub(crate) fn parse_dest(dest: Option<&Value>) -> Result<FallbackDest, String> {
             .and_then(|p| u16::try_from(p).ok())
             .map(localhost)
             .ok_or_else(|| "invalid dest port".to_string()),
+        Some(Value::String(s)) if s == "serve-ws-none" => Ok(FallbackDest::ServeWsNone),
         Some(Value::String(s)) if s.starts_with('/') || s.starts_with('@') => {
             if cfg!(unix) {
                 Ok(FallbackDest::Unix(s.clone()))

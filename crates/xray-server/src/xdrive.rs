@@ -24,6 +24,12 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 
+use xray_transport::xdrive::{
+    keep_alive_for, XdriveConfig as TransportXdriveConfig, XdriveHttpConfig, XdriveS3,
+    XdriveServerStorage, XdriveStorageConfig, XdriveTemplate, XdriveTransport, XdriveTuning,
+};
+use xray_transport::{BoxedTransportStream, TlsClientConfig, TransportDialer};
+
 use xray_proxy::vless::VisionStreamIo;
 
 #[derive(Clone)]
@@ -127,13 +133,25 @@ impl Default for XdriveParams {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct XdriveConfig {
     pub remote_folder: String,
     pub service: String,
     pub secrets: Vec<String>,
     pub params: XdriveParams,
+    pub transport: Option<Arc<XdriveTransport>>,
 }
+
+impl PartialEq for XdriveConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.remote_folder == other.remote_folder
+            && self.service == other.service
+            && self.secrets == other.secrets
+            && self.params == other.params
+    }
+}
+
+impl Eq for XdriveConfig {}
 
 fn local_u32(settings: &Value, key: &str) -> Result<Option<u32>, String> {
     match settings.get(key) {
@@ -231,12 +249,11 @@ pub fn parse_xdrive_settings(settings: &Value) -> Result<XdriveConfig, String> {
         }
         _ => {}
     }
-    // Only local storage is implemented; the others would quietly fall back to it.
-    if service != "local" {
-        return Err(format!(
-            r#"xdrive "service": "{service}" is not supported yet, only "local""#
-        ));
-    }
+    let transport = if service == "local" {
+        None
+    } else {
+        Some(Arc::new(build_http_xdrive_transport(settings)?))
+    };
 
     let segment_bytes = local_u32(settings, "segmentBytes")?
         .map(|value| (value as usize).min(MAX_SEGMENT_BYTES))
@@ -295,7 +312,133 @@ pub fn parse_xdrive_settings(settings: &Value) -> Result<XdriveConfig, String> {
             session_ttl,
             concurrency,
         },
+        transport,
     })
+}
+
+fn build_http_xdrive_transport(settings: &Value) -> Result<XdriveTransport, String> {
+    let synth = serde_json::json!({
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "127.0.0.1",
+                    "port": 443,
+                    "users": [{
+                        "id": "00000000-0000-0000-0000-000000000000",
+                        "encryption": "mlkem768x25519plus.native.0rtt.XKbaq1BuzJKKKPxZbwgRpn-gYQbnhrYketgezASCL1I"
+                    }]
+                }]
+            },
+            "mux": {"enabled": true, "concurrency": 8, "xudpConcurrency": 8},
+            "streamSettings": {
+                "network": "xdrive",
+                "xdriveSettings": settings
+            }
+        }]
+    });
+    let parsed = xray_config::parse_xray_json(&synth.to_string()).map_err(|e| {
+        let msgs: Vec<String> = e.diagnostics.iter().map(|d| d.message.clone()).collect();
+        if msgs.is_empty() {
+            "invalid xdriveSettings".to_owned()
+        } else {
+            msgs.join("; ")
+        }
+    })?;
+    let stream = &parsed.config.outbounds[0].stream;
+    let xray_config::StreamTransport::Xdrive(xs) = &stream.transport else {
+        return Err("expected xdrive transport".to_owned());
+    };
+    let xmux = &xs.xmux;
+    let to_range = |r: xray_config::XhttpRange| xray_transport::stream::XhttpRange {
+        from: r.from,
+        to: r.to,
+    };
+    let http = XdriveHttpConfig {
+        tls: TlsClientConfig {
+            server_name: String::new(),
+            allow_insecure: false,
+            pinned_peer_cert_sha256: Vec::new(),
+            verify_peer_cert_by_name: Vec::new(),
+            custom_roots: Vec::new(),
+            alpn: Vec::new(),
+            fingerprint: Some("chrome".to_owned()),
+        },
+        fronting: xs.fronting.as_ref().map(|(address, port)| {
+            let addr = match address {
+                xray_config::TargetAddr::Ip(ip) => xray_routing::TargetAddr::Ip(*ip),
+                xray_config::TargetAddr::Domain(d) => xray_routing::TargetAddr::Domain(d.clone()),
+            };
+            (addr, *port)
+        }),
+        xmux: xray_transport::stream::XhttpXmuxPolicy {
+            max_concurrency: to_range(xmux.max_concurrency),
+            max_connections: to_range(xmux.max_connections),
+            c_max_reuse_times: to_range(xmux.c_max_reuse_times),
+            h_max_request_times: to_range(xmux.h_max_request_times),
+            h_max_reusable_secs: to_range(xmux.h_max_reusable_secs),
+            h_keep_alive_period_secs: xmux.h_keep_alive_period_secs,
+        },
+        keep_alive: keep_alive_for(xmux.h_keep_alive_period_secs),
+        h3: None,
+    };
+    let storage = match xs.service {
+        xray_config::XdriveService::GoogleDrive => XdriveStorageConfig::GoogleDrive {
+            folder: xs.remote_folder.clone(),
+            secrets: xs.secrets.clone(),
+            http,
+        },
+        xray_config::XdriveService::S3 => {
+            let s3 = xs
+                .s3
+                .as_ref()
+                .ok_or_else(|| r#"service "s3" needs an "s3" object"#.to_owned())?;
+            let secret = |idx: usize| xs.secrets.get(idx).cloned().unwrap_or_default();
+            XdriveStorageConfig::S3 {
+                s3: XdriveS3 {
+                    endpoint: s3.endpoint.clone(),
+                    region: s3.region.clone(),
+                    bucket: s3.bucket.clone(),
+                    path_style: s3.path_style,
+                    remote_folder: xs.remote_folder.clone(),
+                    access_key: secret(0),
+                    secret_key: secret(1),
+                    session_token: xs.secrets.get(2).cloned(),
+                },
+                http,
+            }
+        }
+        xray_config::XdriveService::Template => {
+            let template = xs
+                .template
+                .as_ref()
+                .ok_or_else(|| r#"service "template" needs a "template" object"#.to_owned())?;
+            XdriveStorageConfig::Template {
+                template: XdriveTemplate {
+                    template: template.clone(),
+                    folder: xs.remote_folder.clone(),
+                    secrets: xs.secrets.clone(),
+                },
+                http,
+            }
+        }
+        xray_config::XdriveService::Local | xray_config::XdriveService::Unset => {
+            return Err("unexpected local/unset service".to_owned())
+        }
+    };
+    Ok(XdriveTransport::new(TransportXdriveConfig {
+        storage,
+        tuning: XdriveTuning {
+            segment_bytes: xs.segment_bytes,
+            flush_interval_ms: xs.flush_interval_ms,
+            poll_interval_ms: xs.poll_interval_ms,
+            max_poll_interval_ms: xs.max_poll_interval_ms,
+            session_ttl_seconds: xs.session_ttl_seconds,
+            concurrency: xs.concurrency,
+            eager_window_ms: xs.eager_window_ms,
+            hole_timeout_ms: xs.hole_timeout_ms,
+        },
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,7 +1269,14 @@ impl VisionStreamIo for XdriveStream {
 // Dialer (Client Outbound side)
 // ---------------------------------------------------------------------------
 
-pub async fn dial(config: &XdriveConfig) -> io::Result<XdriveStream> {
+pub async fn dial(config: &XdriveConfig) -> io::Result<BoxedTransportStream> {
+    if let Some(ref transport) = config.transport {
+        let dialer = TransportDialer::system().map_err(|e| io::Error::other(e.to_string()))?;
+        return transport
+            .open_stream(&dialer)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()));
+    }
     let storage = Arc::new(LocalStorage::new(&config.remote_folder)?);
     let session_id = hex_encode(&rand::random::<[u8; 16]>());
     let announce = announce_name(&session_id, SystemTime::now());
@@ -1136,12 +1286,9 @@ pub async fn dial(config: &XdriveConfig) -> io::Result<XdriveStream> {
     let write_prefix = format!("{STREAMS_DIR}/{session_id}/{UPLINK_DIR}");
     let read_prefix = format!("{STREAMS_DIR}/{session_id}/{DOWNLINK_DIR}");
 
-    Ok(XdriveStream::new(
-        storage,
-        write_prefix,
-        read_prefix,
-        config.params.clone(),
-    ))
+    Ok(Box::new(crate::outbound_transport::TransportStreamWrapper(
+        XdriveStream::new(storage, write_prefix, read_prefix, config.params.clone()),
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -1298,6 +1445,9 @@ pub async fn start_inbound(
     ctx: Arc<crate::vless::Context>,
     settings: Arc<XdriveConfig>,
 ) -> Result<tokio::task::AbortHandle, String> {
+    if let Some(ref transport) = settings.transport {
+        return start_http_inbound(transport.clone(), ctx, settings).await;
+    }
     let storage = Arc::new(LocalStorage::new(&settings.remote_folder).map_err(|e| e.to_string())?);
     let cancel_token = CancellationToken::new();
     let listener = XdriveListener::new(
@@ -1348,6 +1498,183 @@ pub async fn start_inbound(
                 active = Instant::now();
                 delay = settings.params.min_poll_interval;
             } else if active.elapsed() < settings.params.eager_window {
+                delay = settings.params.min_poll_interval;
+            } else {
+                delay = (delay * 2).min(settings.params.max_poll_interval);
+            }
+
+            tokio::select! {
+                _ = cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    });
+
+    Ok(task.abort_handle())
+}
+
+async fn start_http_inbound(
+    transport: Arc<XdriveTransport>,
+    ctx: Arc<crate::vless::Context>,
+    settings: Arc<XdriveConfig>,
+) -> Result<tokio::task::AbortHandle, String> {
+    let dialer =
+        TransportDialer::system().map_err(|e| format!("xdrive inbound open failed: {e}"))?;
+    let storage: XdriveServerStorage = transport
+        .open_server_storage(&dialer)
+        .await
+        .map_err(|e| format!("xdrive inbound open failed: {e}"))?;
+    let cancel_token = CancellationToken::new();
+    let active: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let handled: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
+    let idle_since: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
+
+    // Cleanup loop for expired non-slot streams.
+    if !storage.uses_slots() {
+        let st_clean = storage.clone();
+        let active_clean = Arc::clone(&active);
+        let handled_clean = Arc::clone(&handled);
+        let idle_clean = Arc::clone(&idle_since);
+        let ttl = settings.params.session_ttl;
+        let tok = cancel_token.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = tok.cancelled() => return,
+                    _ = interval.tick() => {
+                        let Ok(entries) = st_clean.list(STREAMS_DIR).await else {
+                            continue;
+                        };
+                        let now = Instant::now();
+                        let mut expired = Vec::new();
+                        {
+                            let act = active_clean.lock().await;
+                            let mut hand = handled_clean.lock().await;
+                            let mut idle = idle_clean.lock().await;
+                            let mut present = HashSet::new();
+                            for (sess, _) in entries {
+                                present.insert(sess.clone());
+                                if act.contains(&sess) {
+                                    idle.remove(&sess);
+                                    continue;
+                                }
+                                if let Some(&at) = hand.get(&sess) {
+                                    if now.duration_since(at) < ttl {
+                                        idle.remove(&sess);
+                                        continue;
+                                    }
+                                }
+                                match idle.get(&sess) {
+                                    None => {
+                                        idle.insert(sess, now);
+                                    }
+                                    Some(&since) if now.duration_since(since) >= ttl => {
+                                        expired.push(sess.clone());
+                                        idle.remove(&sess);
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                            idle.retain(|k, _| present.contains(k));
+                            hand.retain(|k, &mut at| act.contains(k) || now.duration_since(at) < ttl);
+                        }
+                        for sess in expired {
+                            let _ = st_clean.delete(&format!("{STREAMS_DIR}/{sess}")).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let task = tokio::spawn(async move {
+        let _stop_cleanup = CancelOnDrop(cancel_token.clone());
+        let mut delay = settings.params.min_poll_interval;
+        let mut active_since = Instant::now();
+
+        loop {
+            let mut accepted_any = false;
+            match storage.list(SESSIONS_DIR).await {
+                Ok(entries) => {
+                    for (entry, inline) in entries {
+                        let full = format!("{SESSIONS_DIR}/{entry}");
+                        let Some((sess, nanos)) = parse_announce(&entry) else {
+                            let st = storage.clone();
+                            tokio::spawn(async move {
+                                let _ = st.delete(&full).await;
+                            });
+                            continue;
+                        };
+                        let now_nanos = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64;
+                        if now_nanos > nanos
+                            && (now_nanos - nanos) / 1_000_000_000
+                                > settings.params.session_ttl.as_secs()
+                        {
+                            let st = storage.clone();
+                            let s = sess.clone();
+                            tokio::spawn(async move {
+                                let _ = st.delete(&full).await;
+                                if !st.uses_slots() {
+                                    let _ = st.delete(&format!("{STREAMS_DIR}/{s}")).await;
+                                }
+                            });
+                            continue;
+                        }
+                        let claimed = {
+                            let mut act = active.lock().await;
+                            let mut hand = handled.lock().await;
+                            if act.contains(&sess) || hand.contains_key(&sess) {
+                                false
+                            } else {
+                                act.insert(sess.clone());
+                                hand.insert(sess.clone(), Instant::now());
+                                true
+                            }
+                        };
+                        if !claimed {
+                            continue;
+                        }
+                        accepted_any = true;
+                        let st = storage.clone();
+                        let vless_ctx = Arc::clone(&ctx);
+                        let active_set = Arc::clone(&active);
+                        tokio::spawn(async move {
+                            let ann = if inline.is_some() {
+                                inline
+                            } else if st.uses_slots() {
+                                st.get(&full).await.ok().flatten()
+                            } else {
+                                None
+                            };
+                            let _ = st.delete(&full).await;
+                            let stream = crate::vless::DirectIoWrapper {
+                                inner: st.accept_session(&sess, ann.as_deref()),
+                            };
+                            let peer = "127.0.0.1:0".parse().unwrap();
+                            let tls = crate::fallback::TlsInfo::default();
+                            if let Err(e) =
+                                crate::vless::serve_stream(stream, &vless_ctx, peer, &tls).await
+                            {
+                                crate::log::debug!("xdrive session {sess} closed: {e}");
+                            }
+                            active_set.lock().await.remove(&sess);
+                        });
+                    }
+                }
+                Err(e) => {
+                    crate::log::warn!("xdrive listener: failed to list sessions: {e}");
+                }
+            }
+
+            if accepted_any {
+                active_since = Instant::now();
+                delay = settings.params.min_poll_interval;
+            } else if active_since.elapsed() < settings.params.eager_window {
                 delay = settings.params.min_poll_interval;
             } else {
                 delay = (delay * 2).min(settings.params.max_poll_interval);
@@ -1464,5 +1791,52 @@ mod tests {
         assert_eq!(received, payload);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn parses_s3_google_drive_and_template_services() {
+        let s3 = serde_json::json!({
+            "service": "s3",
+            "remoteFolder": "xray-s3",
+            "secrets": ["AKIA", "SECRET"],
+            "s3": {
+                "endpoint": "https://s3.example.com",
+                "region": "us-east-1",
+                "bucket": "my-bucket",
+                "pathStyle": true
+            }
+        });
+        let cfg = parse_xdrive_settings(&s3).unwrap();
+        assert_eq!(cfg.service, "s3");
+        assert!(cfg.transport.is_some());
+
+        let gdrive = serde_json::json!({
+            "service": "google-drive",
+            "remoteFolder": "folder-id-123",
+            "secrets": ["cid", "csecret", "rtoken"]
+        });
+        let cfg = parse_xdrive_settings(&gdrive).unwrap();
+        assert_eq!(cfg.service, "google-drive");
+        assert!(cfg.transport.is_some());
+
+        let bad_s3 = serde_json::json!({
+            "service": "s3",
+            "remoteFolder": "xray-s3"
+        });
+        assert!(parse_xdrive_settings(&bad_s3).is_err());
+
+        let template = serde_json::json!({
+            "service": "template",
+            "remoteFolder": "xray-tpl",
+            "template": {
+                "put": {"method": "PUT", "url": "https://storage.example.com/{name}"},
+                "get": {"method": "GET", "url": "https://storage.example.com/{name}"},
+                "delete": {"method": "DELETE", "url": "https://storage.example.com/{name}"},
+                "list": {"method": "GET", "url": "https://storage.example.com/?prefix={prefix}", "response": {"items": "$.items[*]"}}
+            }
+        });
+        let cfg = parse_xdrive_settings(&template).unwrap();
+        assert_eq!(cfg.service, "template");
+        assert!(cfg.transport.is_some());
     }
 }

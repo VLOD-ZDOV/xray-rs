@@ -383,6 +383,12 @@ async fn connect_dest_stream(dest: &FallbackDest) -> io::Result<Box<dyn Stream>>
             Box::new(stream)
         }
         FallbackDest::Unix(path) => Box::new(crate::fallback::connect_unix(path).await?),
+        FallbackDest::ServeWsNone => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "serve-ws-none fallback cannot be dialed",
+            ));
+        }
     };
     Ok(s)
 }

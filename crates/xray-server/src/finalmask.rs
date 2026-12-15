@@ -505,7 +505,7 @@ pub fn validate_and_log_finalmask(outbound: &Value, tag: &str) -> Result<(), Str
             if mask_type.eq_ignore_ascii_case("filter") {
                 validate_filter_mask(mask, &format!("outbound {tag:?}"))?;
             }
-            if !["fragment", "header-custom", "sudoku"]
+            if !["fragment", "header-custom", "sudoku", "xmc"]
                 .iter()
                 .any(|kind| mask_type.eq_ignore_ascii_case(kind))
             {

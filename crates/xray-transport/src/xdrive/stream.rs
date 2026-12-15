@@ -133,7 +133,6 @@ impl XdriveStream {
     }
 
     /// `newSlotConn`: a session that writes the ring `write` and reads `read`.
-    #[cfg(test)]
     pub(crate) fn slots(
         store: Arc<dyn SlotStore>,
         write: SlotTable,

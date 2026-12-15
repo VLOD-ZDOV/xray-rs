@@ -35,7 +35,6 @@ const SLOT_HEADER_LEN: usize = 8 + 8 + 1 + 4 + 4;
 pub(crate) const SLOT_INLINE_LIMIT: usize = 14 << 10;
 /// Xray-core's `maxSlotIDLen`: the longest slot or watermark id a server takes
 /// from a peer's announcement.
-#[cfg(test)]
 const MAX_SLOT_ID_LEN: usize = 128;
 /// So many segments of one size in a row double it, from
 /// [`SLOT_INLINE_LIMIT`] up to `segmentBytes`.
@@ -219,7 +218,6 @@ impl SlotTable {
         )
     }
 
-    #[cfg(test)]
     fn from_json(value: &serde_json::Map<String, serde_json::Value>) -> Result<Self, ()> {
         let slots = match gojson::field(value, "s") {
             None | Some(serde_json::Value::Null) => Vec::new(),
@@ -285,7 +283,6 @@ impl Ring {
 
     /// `decodeRing`: a ring with slots and a watermark each way, as the
     /// server reads an announcement.
-    #[cfg(test)]
     pub(crate) fn from_json(payload: &[u8]) -> Option<Self> {
         let root = gojson::root(payload).ok()?;
         let table = |name| match gojson::object(&root, name) {

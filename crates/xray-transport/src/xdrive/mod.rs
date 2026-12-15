@@ -48,6 +48,7 @@ mod xml;
 mod xmux;
 
 use std::fmt;
+use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -334,6 +335,20 @@ impl XdriveTransport {
         self.open(dialer, Some(resolver)).await
     }
 
+    /// Opens the server-side storage handle for listing and accepting sessions.
+    pub async fn open_server_storage(
+        &self,
+        dialer: &TransportDialer,
+    ) -> Result<XdriveServerStorage, TransportError> {
+        let (storage, slots) = open_storage(&self.backend, dialer, None).await?;
+        Ok(XdriveServerStorage {
+            storage,
+            slots,
+            params: self.params,
+            slot_params: self.slot_params,
+        })
+    }
+
     async fn open(
         &self,
         dialer: &TransportDialer,
@@ -520,6 +535,64 @@ async fn open_storage(
 
 fn storage_error(error: StorageError) -> TransportError {
     TransportError::Xdrive(error.to_string())
+}
+
+/// Storage handle used by server-side XDRIVE inbounds across all backends.
+#[derive(Clone, Debug)]
+pub struct XdriveServerStorage {
+    storage: Arc<dyn Storage>,
+    slots: Option<Arc<dyn SlotStore>>,
+    params: Params,
+    slot_params: Params,
+}
+
+impl XdriveServerStorage {
+    pub async fn list(&self, prefix: &str) -> io::Result<Vec<(String, Option<Vec<u8>>)>> {
+        let entries = self.storage.list(prefix).await.map_err(io::Error::other)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| (e.name, e.inline.map(|b| b.to_vec())))
+            .collect())
+    }
+
+    pub async fn get(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        match self.storage.get(name).await {
+            Ok(data) => Ok(Some(data.to_vec())),
+            Err(StorageError::NotFound) => Ok(None),
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+
+    pub async fn delete(&self, name: &str) -> io::Result<()> {
+        self.storage.delete(name).await.map_err(io::Error::other)
+    }
+
+    pub fn uses_slots(&self) -> bool {
+        self.slots.is_some()
+    }
+
+    pub fn accept_session(
+        &self,
+        session_id: &str,
+        announcement: Option<&[u8]>,
+    ) -> BoxedTransportStream {
+        if let (Some(store), Some(ring)) =
+            (&self.slots, announcement.and_then(slots::Ring::from_json))
+        {
+            return Box::new(XdriveStream::slots(
+                Arc::clone(store),
+                ring.down,
+                ring.up,
+                self.slot_params,
+            ));
+        }
+        Box::new(XdriveStream::new(
+            Arc::clone(&self.storage),
+            names::downlink_prefix(session_id),
+            names::uplink_prefix(session_id),
+            self.params,
+        ))
+    }
 }
 
 /// Test scaffolding, not API: the far end of a session, the way Xray-core's

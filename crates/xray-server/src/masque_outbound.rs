@@ -6,22 +6,54 @@ use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::{Method, Request, StatusCode};
 use serde_json::Value;
 use tokio::sync::{mpsc, Mutex};
+use xray_transport::masque::{
+    dial_h2, dial_h3, IpPrefix as MasqueIpPrefix, MasqueH2Config, MasqueH3Config, MasqueRequest,
+    MasqueTunnel, MasqueWarp, H2_KEEP_ALIVE, INITIAL_PACKET_SIZE, QUIC_IDLE_TIMEOUT,
+    QUIC_KEEP_ALIVE,
+};
+use xray_transport::stream::{H3QuicConfig, H3QuicVersion};
 use xray_transport::{ConnectorConfig, TlsClientConfig, TlsConnector};
 use xray_wireguard::{Client, Ip, Packet, TcpStream, UdpSession};
+use zeroize::Zeroizing;
 
 use crate::masque_capsule::{
     decode_address_assign_value, decode_datagram_value, encode_datagram_capsule, first_assigned_ip,
     read_capsule, CAPSULE_ADDRESS_ASSIGN, CAPSULE_DATAGRAM,
 };
 use crate::masque_inbound::H2StreamReader;
+use crate::outbound_transport::TransportStreamWrapper;
 use crate::vless::{resolve_all, Host};
 
-const ESTABLISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(10);
+const WARP_CONNECTION_ID_LEN: u8 = 20;
+
+#[derive(Debug, Clone, Default)]
+pub struct MasqueXmux {
+    pub max_connections: usize,
+    pub c_max_reuse_times: u32,
+    pub h_max_request_times: u32,
+    pub h_max_reusable_secs: u64,
+    pub keepalive_period: Option<Duration>,
+}
+
+#[derive(Debug)]
+struct PooledTunnel {
+    client: Client,
+    created_at: Instant,
+    uses: u32,
+}
+
+#[derive(Debug, Default)]
+struct MasquePool {
+    tunnels: Vec<PooledTunnel>,
+    next: usize,
+}
 
 #[derive(Debug)]
 pub struct MasqueOutbound {
@@ -34,7 +66,9 @@ pub struct MasqueOutbound {
     pub tls_config: TlsClientConfig,
     pub alpn: Vec<String>,
     pub remote_dns: Vec<SocketAddr>,
-    client: Mutex<Option<Client>>,
+    pub warp: Option<MasqueWarp>,
+    pub xmux: MasqueXmux,
+    pool: Mutex<MasquePool>,
 }
 
 fn is_netip_addr(text: &str) -> bool {
@@ -178,11 +212,10 @@ impl MasqueOutbound {
             Some(settings) if settings.is_object() => settings,
             Some(_) => return Err("masqueSettings must be an object".into()),
         };
-        if masque_settings.get("warp").is_some_and(|w| !w.is_null()) {
-            return Err(err("MASQUE: \"warp\" in masqueSettings is not supported"));
-        }
-        if let Some(xmux) = masque_settings.get("xmux").filter(|value| !value.is_null()) {
-            let Some(xmux) = xmux.as_object() else {
+
+        let mut xmux = MasqueXmux::default();
+        if let Some(xmux_val) = masque_settings.get("xmux").filter(|value| !value.is_null()) {
+            let Some(xmux_obj) = xmux_val.as_object() else {
                 return Err("masqueSettings.xmux must be an object".into());
             };
             for key in [
@@ -192,36 +225,118 @@ impl MasqueOutbound {
                 "hMaxRequestTimes",
                 "hMaxReusableSecs",
             ] {
-                if let Some(value) = xmux.get(key).filter(|value| !value.is_null()) {
+                if let Some(value) = xmux_obj.get(key).filter(|value| !value.is_null()) {
                     if !is_int32_range(value) {
                         return Err(format!("invalid integer range in xmux.{key}"));
                     }
                 }
             }
-            if xmux.get("maxConnections").is_some_and(|v| !v.is_null())
-                && xmux.get("maxConcurrency").is_some_and(|v| !v.is_null())
+            if xmux_obj.get("maxConnections").is_some_and(|v| !v.is_null())
+                && xmux_obj.get("maxConcurrency").is_some_and(|v| !v.is_null())
             {
                 return Err(
                     "xmux: maxConnections cannot be specified together with maxConcurrency".into(),
                 );
             }
-            if let Some(keepalive) = xmux.get("keepalive").filter(|value| !value.is_null()) {
+            if let Some(keepalive) = xmux_obj.get("keepalive").filter(|value| !value.is_null()) {
                 if !keepalive.is_boolean() {
                     return Err("xmux.keepalive must be a boolean".into());
                 }
             }
-            crate::log::warn!("MASQUE: masqueSettings \"xmux\" is not supported and is ignored");
+        }
+
+        let warp_present = masque_settings.get("warp").is_some_and(|w| !w.is_null());
+        let xmux_present = masque_settings.get("xmux").is_some_and(|x| !x.is_null());
+        let mut warp_cfg: Option<MasqueWarp> = None;
+        let mut default_warp_host = String::new();
+        let mut default_warp_path = String::new();
+        if warp_present || xmux_present {
+            let mut synth_masque = serde_json::Map::new();
+            if let Some(w) = masque_settings.get("warp").filter(|v| !v.is_null()) {
+                synth_masque.insert("warp".to_owned(), w.clone());
+            }
+            if let Some(x) = masque_settings.get("xmux").filter(|v| !v.is_null()) {
+                let mut x_clean = x.clone();
+                if let Some(obj) = x_clean.as_object_mut() {
+                    // `xray-config` rejects unsupported boolean alias `keepalive` unless mapped.
+                    if let Some(ka) = obj.remove("keepalive") {
+                        if ka == Value::Bool(true) && !obj.contains_key("hKeepAlivePeriod") {
+                            obj.insert("hKeepAlivePeriod".to_owned(), Value::from(45));
+                        }
+                    }
+                }
+                synth_masque.insert("xmux".to_owned(), x_clean);
+            }
+            let synth = serde_json::json!({
+                "outbounds": [{
+                    "protocol": "masque",
+                    "settings": { "address": address, "port": port },
+                    "streamSettings": {
+                        "network": "masque",
+                        "security": "tls",
+                        "tlsSettings": {
+                            "serverName": tls_config.server_name,
+                            "alpn": alpn,
+                        },
+                        "masqueSettings": Value::Object(synth_masque),
+                    }
+                }]
+            });
+            let parsed = xray_config::parse_xray_json(&synth.to_string()).map_err(|e| {
+                let msgs: Vec<String> = e.diagnostics.iter().map(|d| d.message.clone()).collect();
+                if msgs.is_empty() {
+                    "invalid masqueSettings".to_owned()
+                } else {
+                    msgs.join("; ")
+                }
+            })?;
+            if let xray_config::StreamTransport::Masque(ms) =
+                &parsed.config.outbounds[0].stream.transport
+            {
+                if let Some(w) = &ms.warp {
+                    warp_cfg = Some(MasqueWarp {
+                        private_key: w.private_key.clone(),
+                        public_key: w.public_key.clone(),
+                        addresses: w
+                            .addresses
+                            .iter()
+                            .map(|&(addr, prefix)| MasqueIpPrefix::new(addr, prefix))
+                            .collect(),
+                    });
+                    default_warp_host = ms.host.clone();
+                    default_warp_path = ms.path.clone();
+                }
+                let mc = ms.xmux.max_connections.to.max(0) as usize;
+                let mconc = ms.xmux.max_concurrency.to.max(0) as usize;
+                xmux.max_connections = mc.max(mconc);
+                xmux.c_max_reuse_times = ms.xmux.c_max_reuse_times.to.max(0) as u32;
+                xmux.h_max_request_times = ms.xmux.h_max_request_times.to.max(0) as u32;
+                xmux.h_max_reusable_secs = ms.xmux.h_max_reusable_secs.to.max(0) as u64;
+                if ms.xmux.h_keep_alive_period_secs > 0 {
+                    xmux.keepalive_period =
+                        Some(Duration::from_secs(ms.xmux.h_keep_alive_period_secs as u64));
+                }
+            }
         }
         let path = match masque_settings.get("path") {
             None | Some(Value::Null) => String::new(),
             Some(Value::String(path)) => path.clone(),
             Some(_) => return Err("masqueSettings.path must be a string".into()),
         };
-        let path = crate::masque_capsule::normalize_path(&path)?;
+        let path = if path.is_empty() && !default_warp_path.is_empty() {
+            default_warp_path
+        } else {
+            crate::masque_capsule::normalize_path(&path)?
+        };
         let host_override = match masque_settings.get("host") {
             None | Some(Value::Null) => String::new(),
             Some(Value::String(host)) => host.clone(),
             Some(_) => return Err("masqueSettings.host must be a string".into()),
+        };
+        let host_override = if host_override.is_empty() && !default_warp_host.is_empty() {
+            default_warp_host
+        } else {
+            host_override
         };
         if !host_override.is_empty() {
             validate_host(&host_override)?;
@@ -238,6 +353,9 @@ impl MasqueOutbound {
             Some(_) => return Err("masqueSettings.pass must be a string".into()),
         };
         let has_creds = !user.is_empty() || !pass.is_empty();
+        if has_creds && warp_cfg.is_some() {
+            return Err(r#""user" and "pass" can't be used with "warp""#.into());
+        }
         let mut headers = HashMap::new();
         let headers_value = match masque_settings.get("headers") {
             None | Some(Value::Null) => None,
@@ -290,7 +408,9 @@ impl MasqueOutbound {
             tls_config,
             alpn,
             remote_dns,
-            client: Mutex::new(None),
+            warp: warp_cfg,
+            xmux,
+            pool: Mutex::new(MasquePool::default()),
         })
     }
 
@@ -344,17 +464,37 @@ impl MasqueOutbound {
     }
 
     async fn get_client(&self) -> io::Result<Client> {
-        let mut guard = self.client.lock().await;
-        if let Some(ref c) = *guard {
-            if c.is_live() {
-                return Ok(c.clone());
-            }
+        let max_conns = self.xmux.max_connections.max(1);
+        let reuse_limit = match (self.xmux.c_max_reuse_times, self.xmux.h_max_request_times) {
+            (0, 0) => None,
+            (a, 0) | (0, a) => Some(a),
+            (a, b) => Some(a.min(b)),
+        };
+        let max_age = (self.xmux.h_max_reusable_secs > 0)
+            .then(|| Duration::from_secs(self.xmux.h_max_reusable_secs));
+
+        let mut guard = self.pool.lock().await;
+        let now = Instant::now();
+        guard.tunnels.retain(|t| {
+            t.client.is_live()
+                && max_age.is_none_or(|age| now.duration_since(t.created_at) < age)
+                && reuse_limit.is_none_or(|limit| t.uses < limit)
+        });
+
+        if guard.tunnels.len() >= max_conns {
+            let idx = guard.next % guard.tunnels.len();
+            guard.next = (idx + 1) % guard.tunnels.len();
+            guard.tunnels[idx].uses = guard.tunnels[idx].uses.saturating_add(1);
+            return Ok(guard.tunnels[idx].client.clone());
         }
+        drop(guard);
 
         let use_h2 =
             self.alpn.contains(&"h2".to_string()) && !self.alpn.contains(&"h3".to_string());
         let start = async {
-            if use_h2 {
+            if let Some(ref warp) = self.warp {
+                self.start_warp_client(warp, use_h2).await
+            } else if use_h2 {
                 self.start_h2_client().await
             } else {
                 self.start_h3_client().await
@@ -366,8 +506,83 @@ impl MasqueOutbound {
                 io::Error::new(io::ErrorKind::TimedOut, "MASQUE connection timed out")
             })??;
 
-        *guard = Some(client.clone());
+        let mut guard = self.pool.lock().await;
+        guard.tunnels.push(PooledTunnel {
+            client: client.clone(),
+            created_at: Instant::now(),
+            uses: 1,
+        });
         Ok(client)
+    }
+
+    async fn start_warp_client(&self, warp: &MasqueWarp, use_h2: bool) -> io::Result<Client> {
+        let host = match self.address.parse::<IpAddr>() {
+            Ok(ip) => Host::Ip(ip),
+            Err(_) => Host::Domain(self.address.clone()),
+        };
+        let addrs = resolve_all(&host, self.port).await?;
+        let target_addr = addrs.into_iter().next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "could not resolve server address")
+        })?;
+        let connector = TlsConnector::system().map_err(io::Error::other)?;
+        let req_headers: Vec<(String, Zeroizing<String>)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), Zeroizing::new(v.clone())))
+            .collect();
+        let request = MasqueRequest {
+            host: self.host.clone(),
+            path: self.path.clone(),
+            headers: req_headers,
+        };
+        let tunnel = if use_h2 {
+            let tcp = tokio::net::TcpStream::connect(target_addr).await?;
+            let warp_tls = warp.tls().map_err(io::Error::other)?;
+            let mut tls_cfg = self.tls_config.clone();
+            tls_cfg.alpn = vec!["h2".to_owned()];
+            let (mut stream, _) = connector
+                .connect_warp_stream(Box::new(TransportStreamWrapper(tcp)), &tls_cfg, &warp_tls)
+                .await
+                .map_err(io::Error::other)?;
+            stream.release_record_alignment();
+            dial_h2(
+                stream,
+                MasqueH2Config {
+                    authority: self.authority(),
+                    request,
+                    keep_alive: self.xmux.keepalive_period.or(Some(H2_KEEP_ALIVE)),
+                    warp: Some(warp.addresses.clone()),
+                },
+            )
+            .await
+            .map_err(io::Error::other)?
+        } else {
+            let quic = H3QuicConfig {
+                version: H3QuicVersion::V1,
+                initial_packet_size: Some(INITIAL_PACKET_SIZE),
+                max_idle_timeout: QUIC_IDLE_TIMEOUT,
+                keep_alive_interval: self.xmux.keepalive_period.or(Some(QUIC_KEEP_ALIVE)),
+                connection_id_len: Some(WARP_CONNECTION_ID_LEN),
+                ..H3QuicConfig::default()
+            };
+            dial_h3(
+                MasqueH3Config {
+                    remote_addr: target_addr,
+                    tls: self.tls_config.clone(),
+                    socket_protector: None,
+                    quic,
+                    authority: self.authority(),
+                    request,
+                    warp: Some(warp.clone()),
+                    realm: None,
+                    network_changes: None,
+                },
+                &connector,
+            )
+            .await
+            .map_err(io::Error::other)?
+        };
+        bridge_masque_tunnel(&self.tag, tunnel, &warp.addresses).await
     }
 
     async fn start_h2_client(&self) -> io::Result<Client> {
@@ -819,6 +1034,58 @@ async fn resolve_via_remote_dns(
     Err(last_err)
 }
 
+async fn bridge_masque_tunnel(
+    tag: &str,
+    tunnel: MasqueTunnel,
+    fallback_addrs: &[MasqueIpPrefix],
+) -> io::Result<Client> {
+    let tunnel = Arc::new(tunnel);
+    let mut local_ips = tunnel.local_addrs().to_vec();
+    if local_ips.is_empty() {
+        local_ips = fallback_addrs.iter().map(|p| p.addr).collect();
+    }
+    let assigned_ip = local_ips
+        .iter()
+        .find(|ip| ip.is_ipv4())
+        .or_else(|| local_ips.first())
+        .copied()
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "no address assigned for WARP")
+        })?;
+    let mtu = tunnel.max_packet_size().max(1280);
+    let (to_tunnel_tx, mut to_tunnel_rx) = mpsc::channel::<Packet<Ip>>(128);
+    let (from_tunnel_tx, from_tunnel_rx) = mpsc::channel::<Packet<Ip>>(128);
+    let mtu_u16 = u16::try_from(mtu).unwrap_or(u16::MAX);
+    let client = Client::start_raw(vec![assigned_ip], mtu_u16, to_tunnel_tx, from_tunnel_rx)
+        .await
+        .map_err(|e| io::Error::other(format!("failed to start userspace stack: {e:?}")))?;
+
+    let t_read = Arc::clone(&tunnel);
+    tokio::spawn(async move {
+        while let Ok(pkt_bytes) = t_read.read_packet().await {
+            if let Ok(pkt) = Packet::from_bytes(BytesMut::from(pkt_bytes.as_ref())).try_into_ip() {
+                if from_tunnel_tx.send(pkt).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let t_write = Arc::clone(&tunnel);
+    tokio::spawn(async move {
+        while let Some(pkt) = to_tunnel_rx.recv().await {
+            let bytes = pkt.into_bytes();
+            if t_write.write_packet(bytes.as_ref()).await.is_err() {
+                break;
+            }
+        }
+        t_write.close();
+    });
+
+    crate::log::info!("MASQUE WARP outbound {tag} connected, assigned IP {assigned_ip}");
+    Ok(client)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,5 +1114,82 @@ mod tests {
             .unwrap();
         assert_eq!(addrs, vec!["203.0.113.42:443".parse().unwrap()]);
         task.abort();
+    }
+
+    #[test]
+    fn parses_xmux_and_warp_settings() {
+        let xmux_cfg = serde_json::json!({
+            "tag": "masque-xmux",
+            "protocol": "masque",
+            "settings": { "address": "127.0.0.1", "port": 443 },
+            "streamSettings": {
+                "network": "masque",
+                "security": "tls",
+                "tlsSettings": { "serverName": "example.com" },
+                "masqueSettings": {
+                    "xmux": {
+                        "maxConnections": 4,
+                        "cMaxReuseTimes": 100,
+                        "hMaxRequestTimes": 200,
+                        "hMaxReusableSecs": 300,
+                        "keepalive": true
+                    }
+                }
+            }
+        });
+        let parsed = MasqueOutbound::parse("masque-xmux", &xmux_cfg).unwrap();
+        assert_eq!(parsed.xmux.max_connections, 4);
+        assert_eq!(parsed.xmux.c_max_reuse_times, 100);
+        assert_eq!(parsed.xmux.h_max_request_times, 200);
+        assert_eq!(parsed.xmux.h_max_reusable_secs, 300);
+        assert_eq!(parsed.xmux.keepalive_period, Some(Duration::from_secs(45)));
+
+        // Reject user/pass alongside warp as Xray-core does.
+        use base64::Engine;
+        use rcgen::PublicKeyData;
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let priv_b64 = base64::engine::general_purpose::STANDARD.encode(kp.serialize_der());
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(kp.subject_public_key_info());
+        let warp_with_user = serde_json::json!({
+            "tag": "masque-warp",
+            "protocol": "masque",
+            "settings": { "address": "162.159.198.2", "port": 443 },
+            "streamSettings": {
+                "network": "masque",
+                "security": "tls",
+                "tlsSettings": { "serverName": "consumer-masque.cloudflareclient.com" },
+                "masqueSettings": {
+                    "user": "alice",
+                    "pass": "secret",
+                    "warp": {
+                        "privateKey": priv_b64,
+                        "publicKey": pub_b64,
+                        "address": ["172.16.0.2/32"]
+                    }
+                }
+            }
+        });
+        assert!(MasqueOutbound::parse("masque-warp", &warp_with_user).is_err());
+
+        let warp_ok = serde_json::json!({
+            "tag": "masque-warp",
+            "protocol": "masque",
+            "settings": { "address": "162.159.198.2", "port": 443 },
+            "streamSettings": {
+                "network": "masque",
+                "security": "tls",
+                "tlsSettings": { "serverName": "consumer-masque.cloudflareclient.com" },
+                "masqueSettings": {
+                    "warp": {
+                        "privateKey": priv_b64,
+                        "publicKey": pub_b64,
+                        "address": ["172.16.0.2/32"]
+                    }
+                }
+            }
+        });
+        let ok = MasqueOutbound::parse("masque-warp", &warp_ok).unwrap();
+        assert!(ok.warp.is_some());
     }
 }

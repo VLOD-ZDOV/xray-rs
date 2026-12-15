@@ -67,6 +67,7 @@ mod xray_keys;
 use crate::routing::Router;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -762,11 +763,7 @@ pub(crate) async fn start_inbound(
     }
 
     let listener = bind(inbound).await?;
-    crate::log::info!(
-        "listening {} on {}",
-        inbound.tag,
-        listener.local_addr().map_err(|e| e.to_string())?
-    );
+    crate::log::info!("listening {} on {}", inbound.tag, listener.display_addr());
     let is_ss_udp = inbound.protocol == InboundProtocol::Shadowsocks && inbound.udp;
     let is_dokodemo_udp = inbound.protocol == InboundProtocol::Dokodemo && inbound.udp;
     let dokodemo_settings = inbound.dokodemo.clone();
@@ -877,7 +874,122 @@ async fn start_dokodemo_udp(
     Ok(tokio::spawn(udp_handler.run()).abort_handle())
 }
 
-async fn bind(inbound: &Inbound) -> Result<TcpListener, String> {
+enum InboundListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix {
+        listener: tokio::net::UnixListener,
+        addr_label: String,
+        unlink_on_drop: Option<std::path::PathBuf>,
+    },
+}
+
+impl Drop for InboundListener {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Self::Unix {
+            unlink_on_drop: Some(path),
+            ..
+        } = self
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl InboundListener {
+    fn display_addr(&self) -> String {
+        match self {
+            Self::Tcp(l) => l
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|_| "tcp".to_owned()),
+            #[cfg(unix)]
+            Self::Unix { addr_label, .. } => addr_label.clone(),
+        }
+    }
+
+    async fn accept(&self) -> io::Result<(InboundIo, SocketAddr, Option<SocketAddr>, bool)> {
+        match self {
+            Self::Tcp(listener) => {
+                let (stream, peer) = listener.accept().await?;
+                let _ = stream.set_nodelay(true);
+                sockopt::set_nodelay(&stream);
+                let local = stream.local_addr().ok();
+                Ok((InboundIo::Tcp(stream), peer, local, true))
+            }
+            #[cfg(unix)]
+            Self::Unix { listener, .. } => {
+                let (stream, _) = listener.accept().await?;
+                let peer: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                Ok((InboundIo::Unix(stream), peer, None, false))
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn bind_unix_listener(listen: &str) -> Result<InboundListener, String> {
+    if let Some(name) = listen.strip_prefix('@') {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener as StdUnixListener};
+            let bytes = if let Some(padded) = name.strip_prefix('@') {
+                let mut buf = padded.as_bytes().to_vec();
+                buf.resize(107, 0);
+                buf
+            } else {
+                name.as_bytes().to_vec()
+            };
+            let addr = UnixAddr::from_abstract_name(bytes)
+                .map_err(|e| format!("invalid unix socket name {listen:?}: {e}"))?;
+            let std_listener = StdUnixListener::bind_addr(&addr)
+                .map_err(|e| format!("failed to listen on {listen:?}: {e}"))?;
+            std_listener
+                .set_nonblocking(true)
+                .map_err(|e| format!("failed to set unix socket nonblocking: {e}"))?;
+            let listener = tokio::net::UnixListener::from_std(std_listener)
+                .map_err(|e| format!("failed to create unix listener: {e}"))?;
+            return Ok(InboundListener::Unix {
+                listener,
+                addr_label: listen.to_owned(),
+                unlink_on_drop: None,
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = name;
+            return Err("abstract unix sockets are only supported on Linux".into());
+        }
+    }
+    let path = std::path::PathBuf::from(listen);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            use std::os::unix::fs::FileTypeExt;
+            if meta.file_type().is_socket() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("failed to inspect {listen:?}: {e}")),
+    }
+    let listener = tokio::net::UnixListener::bind(&path)
+        .map_err(|e| format!("failed to listen on {listen:?}: {e}"))?;
+    Ok(InboundListener::Unix {
+        listener,
+        addr_label: listen.to_owned(),
+        unlink_on_drop: Some(path),
+    })
+}
+
+async fn bind(inbound: &Inbound) -> Result<InboundListener, String> {
+    if inbound.listen.starts_with('/') || inbound.listen.starts_with('@') {
+        #[cfg(unix)]
+        return bind_unix_listener(&inbound.listen);
+        #[cfg(not(unix))]
+        return Err("unix socket listen is not supported".into());
+    }
     let port = inbound.port;
     if let Some(sockopt) = &inbound.sockopt {
         let candidates: Vec<SocketAddr> = if inbound.listen.is_empty() {
@@ -894,7 +1006,7 @@ async fn bind(inbound: &Inbound) -> Result<TcpListener, String> {
         let mut last = None;
         for addr in candidates {
             match sockopt::bind_tcp(addr, sockopt) {
-                Ok(listener) => return Ok(listener),
+                Ok(listener) => return Ok(InboundListener::Tcp(listener)),
                 Err(e) => last = Some(format!("failed to listen on {addr}: {e}")),
             }
         }
@@ -939,6 +1051,7 @@ async fn bind(inbound: &Inbound) -> Result<TcpListener, String> {
         }
         let std_listener = std::net::TcpListener::from(sock);
         return TcpListener::from_std(std_listener)
+            .map(InboundListener::Tcp)
             .map_err(|e| format!("failed to convert std socket: {e}"));
     }
     Err(last.unwrap_or_else(|| format!("failed to listen on port {port}")))
@@ -970,6 +1083,8 @@ fn bracket(host: &str) -> String {
 
 pub enum InboundIo {
     Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
     Duplex(tokio::io::DuplexStream),
     Masked(xray_transport::BoxedTransportStream),
 }
@@ -982,6 +1097,8 @@ impl AsyncRead for InboundIo {
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
             Self::Duplex(s) => Pin::new(s).poll_read(cx, buf),
             Self::Masked(s) => Pin::new(s).poll_read(cx, buf),
         }
@@ -996,6 +1113,8 @@ impl AsyncWrite for InboundIo {
     ) -> std::task::Poll<std::io::Result<usize>> {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
             Self::Duplex(s) => Pin::new(s).poll_write(cx, buf),
             Self::Masked(s) => Pin::new(s).poll_write(cx, buf),
         }
@@ -1007,6 +1126,8 @@ impl AsyncWrite for InboundIo {
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
             Self::Duplex(s) => Pin::new(s).poll_flush(cx),
             Self::Masked(s) => Pin::new(s).poll_flush(cx),
         }
@@ -1018,6 +1139,8 @@ impl AsyncWrite for InboundIo {
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
             Self::Duplex(s) => Pin::new(s).poll_shutdown(cx),
             Self::Masked(s) => Pin::new(s).poll_shutdown(cx),
         }
@@ -1218,7 +1341,7 @@ impl xray_proxy::vless::VisionStreamIo for InboundStream {
 
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop(
-    listener: TcpListener,
+    listener: InboundListener,
     tproxy: config::TproxyMode,
     accept_proxy_protocol: proxy_proto::ProxyProtocolAccept,
     tls: Option<TlsAcceptors>,
@@ -1228,7 +1351,7 @@ async fn accept_loop(
     tcp_masks: Option<Arc<Vec<tcp_mask::TcpMask>>>,
 ) {
     loop {
-        let (mut stream, mut peer) = match listener.accept().await {
+        let (mut stream, mut peer, local, is_tcp_stream) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
                 crate::log::warn!("accept failed: {e}");
@@ -1236,15 +1359,19 @@ async fn accept_loop(
                 continue;
             }
         };
-        let _ = stream.set_nodelay(true);
-        sockopt::set_nodelay(&stream);
-        let local = stream.local_addr().ok();
         // Where a transparently proxied connection was going, as Xray's TCP hub
         // records it for dokodemo-door followRedirect.
-        let original = match tproxy {
-            config::TproxyMode::Off => None,
-            config::TproxyMode::Tproxy => local,
-            config::TproxyMode::Redirect => sockopt::original_destination(&stream),
+        let original = if is_tcp_stream {
+            match (&stream, tproxy) {
+                (_, config::TproxyMode::Off) => None,
+                (_, config::TproxyMode::Tproxy) => local,
+                (InboundIo::Tcp(tcp), config::TproxyMode::Redirect) => {
+                    sockopt::original_destination(tcp)
+                }
+                _ => None,
+            }
+        } else {
+            None
         };
         let (tls, reality, handler, http_obfs, tcp_masks) = (
             tls.clone(),
@@ -1280,7 +1407,7 @@ async fn accept_loop(
                 Vec::new()
             };
 
-            let mut stream = httpupgrade::PrefixedStream::new(InboundIo::Tcp(stream), leftover);
+            let mut stream = httpupgrade::PrefixedStream::new(stream, leftover);
             if let Some(masks) = tcp_masks {
                 let masked = tokio::time::timeout(
                     handshake_timeout,
@@ -3127,5 +3254,31 @@ mod tests {
             uuid::Uuid::new_v5(&uuid::Uuid::nil(), b"example").to_string(),
             "feb54431-301b-52bb-a6dd-e1e93e81bb9e"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_inbound_socket_binds_and_accepts() {
+        let sock_path =
+            std::env::temp_dir().join(format!("xray-unix-in-{}.sock", rand::random::<u64>()));
+        let cfg = config::parse(
+            &serde_json::json!({
+                "inbounds": [{
+                    "tag": "unix-vless",
+                    "listen": sock_path.to_string_lossy(),
+                    "protocol": "vless",
+                    "settings": {"clients": [{"id": "00000000-0000-0000-0000-000000000000"}], "decryption": "none"}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let listener = bind(&cfg.inbounds[0]).await.unwrap();
+        let client_fut = tokio::net::UnixStream::connect(&sock_path);
+        let (accepted, connected) = tokio::join!(listener.accept(), client_fut);
+        assert!(accepted.is_ok());
+        assert!(connected.is_ok());
+        drop(listener);
+        assert!(!sock_path.exists());
     }
 }
