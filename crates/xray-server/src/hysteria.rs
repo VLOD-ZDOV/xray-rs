@@ -678,6 +678,7 @@ async fn handle_tcp_streams(
             let early = &wire[consumed..];
             let route = RouteRequest {
                 ctx_tag: &ctx.tag,
+                inbound_protocol: Some(ctx.protocol),
                 inbound_port: ctx.port,
                 email: &user.email,
                 peer,
@@ -852,6 +853,7 @@ async fn handle_udp_datagrams(
             };
             let route = RouteRequest {
                 ctx_tag: &ctx.tag,
+                inbound_protocol: Some(ctx.protocol),
                 inbound_port: ctx.port,
                 email: &user.email,
                 peer,

@@ -72,6 +72,23 @@ pub enum InboundProtocol {
     Masque,
 }
 
+impl InboundProtocol {
+    pub const fn as_xray_name(self) -> &'static str {
+        match self {
+            Self::Vless => "vless",
+            Self::Trojan => "trojan",
+            Self::Vmess => "vmess",
+            Self::Socks => "socks",
+            Self::Http => "http",
+            Self::Shadowsocks => "shadowsocks",
+            Self::Dokodemo => "dokodemo-door",
+            Self::Hysteria => "hysteria",
+            Self::Wireguard => "wireguard",
+            Self::Masque => "masque",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TproxyMode {
     #[default]
@@ -2671,13 +2688,22 @@ pub fn parse_sockopt(sockopt: &Value, _owner: &str) -> Result<Option<SockoptSett
         ),
         Some(_) => return Err("sockopt.domainStrategy must be a string".into()),
     };
+    let tcp_keep_alive_interval = int("tcpKeepAliveInterval").map(|v| v as i32);
+    let tcp_keep_alive_idle = int("tcpKeepAliveIdle").map(|v| v as i32);
+    if let (Some(idle), Some(interval)) = (tcp_keep_alive_idle, tcp_keep_alive_interval) {
+        if i64::from(idle) * i64::from(interval) < 0 {
+            return Err(format!(
+                "invalid TcpKeepAliveIdle or TcpKeepAliveInterval value: {idle} {interval}"
+            ));
+        }
+    }
     let positive = |key: &str| int(key).filter(|v| *v > 0).map(|v| v as u32);
     let settings = SockoptSettings {
         mark: int("mark").unwrap_or(0) as u32,
         tcp_fast_open,
         tproxy,
-        tcp_keep_alive_interval: int("tcpKeepAliveInterval").map(|v| v as i32),
-        tcp_keep_alive_idle: int("tcpKeepAliveIdle").map(|v| v as i32),
+        tcp_keep_alive_interval,
+        tcp_keep_alive_idle,
         tcp_congestion: Some(str_field(sockopt, "tcpCongestion"))
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
@@ -5428,6 +5454,16 @@ mod tests {
         assert_eq!(he.try_delay_ms, 300);
         assert_eq!(he.max_concurrent_try, 6);
         assert!(parse(serde_json::json!({"addressPortStrategy": "invalid"})).is_err());
+        assert!(parse(serde_json::json!({
+            "tcpKeepAliveIdle": 30,
+            "tcpKeepAliveInterval": -1
+        }))
+        .is_err());
+        assert!(parse(serde_json::json!({
+            "tcpKeepAliveIdle": -1,
+            "tcpKeepAliveInterval": 15
+        }))
+        .is_err());
     }
 
     #[test]

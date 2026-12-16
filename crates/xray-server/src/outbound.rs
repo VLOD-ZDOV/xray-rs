@@ -54,7 +54,7 @@ pub async fn connect(
                 settings,
                 &target_host,
                 target_port,
-                decision.open_private,
+                decision.default_final_rule,
             )
             .await
         }
@@ -72,6 +72,7 @@ pub async fn connect(
         Action::Loopback(inbound_tag) => {
             let query = Query {
                 inbound: inbound_tag,
+                inbound_protocol: None,
                 inbound_port: 0,
                 user: "",
                 source: "127.0.0.1:0".parse().unwrap(),
@@ -91,7 +92,8 @@ pub async fn connect(
                 vless_route: None,
                 process_info: None,
             };
-            let next = router.route(&query).await;
+            let mut next = router.route(&query).await;
+            next.default_final_rule = decision.default_final_rule;
             Box::pin(connect(router, &next, host, port)).await
         }
         Action::Metrics => {
@@ -153,9 +155,9 @@ pub fn check_final(
     outbound: &str,
     network: Network,
     addr: SocketAddr,
-    open_private: bool,
+    default_final_rule: crate::routing::DefaultFinalRule,
 ) -> io::Result<()> {
-    match router.final_action(outbound, network, addr, open_private) {
+    match router.final_action(outbound, network, addr, default_final_rule) {
         Action::Block(_) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{addr} blocked by finalRules of {outbound:?}"),
@@ -428,11 +430,11 @@ async fn connect_direct(
     settings: &FreedomSettings,
     host: &Host,
     port: u16,
-    open_private: bool,
+    default_final_rule: crate::routing::DefaultFinalRule,
 ) -> io::Result<Box<dyn Stream>> {
     if let Some(ref proxy_tag) = settings.dialer_proxy {
         let decision = Decision {
-            open_private,
+            default_final_rule,
             ..router.decision_for_tag(proxy_tag)
         };
         let stream = Box::pin(connect(router, &decision, host, port)).await?;
@@ -455,7 +457,7 @@ async fn connect_direct(
     // Xray blackholes the whole connection when any resolved address is blocked.
     for &addr in &addrs {
         if let Action::Block(crate::routing::BlockAction::Hold(rule)) =
-            router.final_action(outbound, Network::Tcp, addr, open_private)
+            router.final_action(outbound, Network::Tcp, addr, default_final_rule)
         {
             return Ok(hold_blocked(rule, addr));
         }
@@ -472,7 +474,7 @@ async fn connect_direct(
                 let valid_addrs: Vec<SocketAddr> = addrs
                     .into_iter()
                     .filter(|&a| {
-                        check_final(router, outbound, Network::Tcp, a, open_private).is_ok()
+                        check_final(router, outbound, Network::Tcp, a, default_final_rule).is_ok()
                     })
                     .collect();
                 if valid_addrs.is_empty() {
@@ -499,7 +501,7 @@ async fn connect_direct(
         }
     }
     for addr in addrs {
-        if let Err(e) = check_final(router, outbound, Network::Tcp, addr, open_private) {
+        if let Err(e) = check_final(router, outbound, Network::Tcp, addr, default_final_rule) {
             last_error = Some(e);
             continue;
         }
@@ -567,7 +569,7 @@ impl UdpLink {
                     &decision.tag,
                     Network::Udp,
                     target,
-                    decision.open_private,
+                    decision.default_final_rule,
                 )?;
                 let bind_ip = settings
                     .send_through
@@ -611,6 +613,7 @@ impl UdpLink {
             Action::Loopback(inbound_tag) => {
                 let query = Query {
                     inbound: inbound_tag,
+                    inbound_protocol: None,
                     inbound_port: 0,
                     user: "",
                     source: "127.0.0.1:0".parse().unwrap(),
@@ -630,7 +633,8 @@ impl UdpLink {
                     vless_route: None,
                     process_info: None,
                 };
-                let next = router.route(&query).await;
+                let mut next = router.route(&query).await;
+                next.default_final_rule = decision.default_final_rule;
                 Box::pin(Self::open(router, &next, host, port)).await
             }
             _ => Err(blocked(&decision.tag)),
@@ -688,7 +692,7 @@ pub enum ConeUdp {
         outbound: String,
         settings: FreedomSettings,
         noised_targets: Arc<Mutex<HashSet<SocketAddr>>>,
-        open_private: bool,
+        default_final_rule: crate::routing::DefaultFinalRule,
     },
     Wireguard {
         wg: Arc<WgOutbound>,
@@ -732,7 +736,7 @@ impl ConeUdp {
                     outbound: decision.tag.clone(),
                     settings: settings.clone(),
                     noised_targets: Arc::new(Mutex::new(HashSet::new())),
-                    open_private: decision.open_private,
+                    default_final_rule: decision.default_final_rule,
                 })
             }
             Action::Wireguard(wg) => {
@@ -762,6 +766,7 @@ impl ConeUdp {
             Action::Loopback(inbound_tag) => {
                 let query = Query {
                     inbound: inbound_tag,
+                    inbound_protocol: None,
                     inbound_port: 0,
                     user: "",
                     source: "127.0.0.1:0".parse().unwrap(),
@@ -775,7 +780,8 @@ impl ConeUdp {
                     vless_route: None,
                     process_info: None,
                 };
-                let next = router.route(&query).await;
+                let mut next = router.route(&query).await;
+                next.default_final_rule = decision.default_final_rule;
                 Box::pin(Self::open(router, &next)).await
             }
             _ => Err(blocked(&decision.tag)),
@@ -789,7 +795,7 @@ impl ConeUdp {
                 router,
                 outbound,
                 settings,
-                open_private,
+                default_final_rule,
                 ..
             } => {
                 let (target_host, target_port) = match &settings.redirect {
@@ -799,7 +805,7 @@ impl ConeUdp {
                 let mut addrs = resolve_all(&target_host, target_port).await?;
                 apply_strategy(&target_host, &mut addrs, settings.strategy)?;
                 let addr = addrs[0];
-                check_final(router, outbound, Network::Udp, addr, *open_private)?;
+                check_final(router, outbound, Network::Udp, addr, *default_final_rule)?;
                 Ok(addr)
             }
             Self::Wireguard { wg, .. } => wg.udp_target(host, port).await,

@@ -643,6 +643,7 @@ impl VlessOutbound {
                         let info = crate::mux::Info {
                             peer: "127.0.0.1:0".parse().unwrap(),
                             tag: tag.clone(),
+                            protocol: "vless-reverse",
                             port: 0,
                             email: String::new(),
                             level: 0,

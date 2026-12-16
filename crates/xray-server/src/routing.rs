@@ -1262,18 +1262,39 @@ impl Detour {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DefaultFinalRule {
+    #[default]
+    None,
+    BlockPrivate,
+    BlockAll,
+}
+
+pub fn default_final_rule_for_protocol(protocol: &str) -> DefaultFinalRule {
+    let lower = protocol.to_ascii_lowercase();
+    match lower.as_str() {
+        "vless-reverse" => DefaultFinalRule::BlockAll,
+        "vless" | "vmess" | "trojan" | "hysteria" | "wireguard" | "masque" => {
+            DefaultFinalRule::BlockPrivate
+        }
+        other if other.starts_with("shadowsocks") => DefaultFinalRule::BlockPrivate,
+        _ => DefaultFinalRule::None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub tag: String,
     pub action: Action,
-    /// Freedom may dial private addresses with no matching `finalRules`
-    /// entry: Xray blocks them only for public proxy inbounds.
-    pub open_private: bool,
+    /// Freedom's default final rule when no explicit `finalRules` entry
+    /// matches, derived from the originating inbound's protocol.
+    pub default_final_rule: DefaultFinalRule,
     pub detour: Detour,
 }
 
 pub struct Query<'a> {
     pub inbound: &'a str,
+    pub inbound_protocol: Option<&'a str>,
     pub inbound_port: u16,
     pub user: &'a str,
     pub source: SocketAddr,
@@ -1815,31 +1836,38 @@ impl Router {
                         dialer_proxy,
                         sockopt,
                     };
-                    for (index, raw) in array(settings, "finalRules").iter().enumerate() {
-                        let at = format!("outbound {tag:?} finalRules[{index}]");
-                        let action = match str_field(raw, "action") {
-                            "allow" => {
-                                parse_final_block(raw, false, &at)?;
-                                Action::Direct(freedom_settings.clone())
-                            }
-                            "block" => {
-                                Action::Block(BlockAction::Hold(parse_final_block(raw, true, &at)?))
-                            }
-                            other => {
-                                return Err(format!(
-                                "outbound {tag:?} finalRules[{index}]: unknown action {other:?}"
-                            ))
-                            }
-                        };
-                        let mut rule =
-                            json!({"type": "field", "outboundTag": STUB_TAG, "network": "tcp,udp"});
-                        for key in ["network", "port", "ip"] {
-                            if let Some(value) = raw.get(key).filter(|v| !v.is_null()) {
-                                rule[key] = value.clone();
-                            }
+                    if freedom_settings.dialer_proxy.is_some() {
+                        if !array(settings, "finalRules").is_empty() {
+                            crate::log::warn!(
+                                r#"The "finalRules" setting is ignored when "sockopt.dialerProxy" is set, since freedom is not the final outbound."#
+                            );
                         }
-                        pending_final.push((tag.clone(), action, synth_rules.len()));
-                        synth_rules.push(rule);
+                    } else {
+                        for (index, raw) in array(settings, "finalRules").iter().enumerate() {
+                            let at = format!("outbound {tag:?} finalRules[{index}]");
+                            let action = match str_field(raw, "action") {
+                                "allow" => {
+                                    parse_final_block(raw, false, &at)?;
+                                    Action::Direct(freedom_settings.clone())
+                                }
+                                "block" => Action::Block(BlockAction::Hold(parse_final_block(
+                                    raw, true, &at,
+                                )?)),
+                                other => {
+                                    return Err(format!(
+                                        "outbound {tag:?} finalRules[{index}]: unknown action {other:?}"
+                                    ))
+                                }
+                            };
+                            let mut rule = json!({"type": "field", "outboundTag": STUB_TAG, "network": "tcp,udp"});
+                            for key in ["network", "port", "ip"] {
+                                if let Some(value) = raw.get(key).filter(|v| !v.is_null()) {
+                                    rule[key] = value.clone();
+                                }
+                            }
+                            pending_final.push((tag.clone(), action, synth_rules.len()));
+                            synth_rules.push(rule);
+                        }
                     }
                     Action::Direct(freedom_settings)
                 }
@@ -2365,32 +2393,31 @@ impl Router {
         }
     }
 
-    /// Xray's freedom `getDefaultFinalRule` blocks private addresses for its
-    /// public proxy inbounds and leaves local ones (socks, http, tunnel)
-    /// free. Only those local ones are opened here, so an untagged inbound or
-    /// a protocol Xray does not list stays blocked.
-    fn inbound_opens_private(&self, tag: &str) -> bool {
+    /// Xray's freedom `getDefaultFinalRule` blocks private addresses only for
+    /// server-side proxy inbounds (and everything for `vless-reverse`), leaving
+    /// client-side inbounds (`http`, `socks`, `dokodemo-door`/`tunnel`, etc.)
+    /// without a default rule even when untagged.
+    fn inbound_default_final_rule(&self, tag: &str) -> DefaultFinalRule {
         let protocols = self
             .inbound_protocols
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        protocols.get(tag).is_some_and(|protocol| {
-            matches!(
-                protocol.to_ascii_lowercase().as_str(),
-                "socks" | "http" | "mixed" | "dokodemo-door" | "dokodemo" | "tunnel"
-            )
-        })
+        protocols
+            .get(tag)
+            .map_or(DefaultFinalRule::None, |protocol| {
+                default_final_rule_for_protocol(protocol)
+            })
     }
 
     /// Freedom's last check on the resolved address: the first matching
-    /// `finalRules` entry wins, otherwise private addresses are blocked
-    /// unless the inbound may reach them.
+    /// `finalRules` entry wins, otherwise the originating inbound's default
+    /// rule applies.
     pub fn final_action(
         &self,
         outbound: &str,
         network: Network,
         addr: SocketAddr,
-        open_private: bool,
+        default_rule: DefaultFinalRule,
     ) -> Action {
         let ip = addr.ip();
         let final_rules = self
@@ -2411,13 +2438,17 @@ impl Router {
                     && rule.matches_ip(Some(&ip))
             })
             .map_or(
-                if !open_private && is_private(ip) {
-                    Action::Block(BlockAction::Hold(DEFAULT_FINAL_BLOCK))
-                } else {
-                    outbounds
+                match default_rule {
+                    DefaultFinalRule::BlockAll => {
+                        Action::Block(BlockAction::Hold(DEFAULT_FINAL_BLOCK))
+                    }
+                    DefaultFinalRule::BlockPrivate if is_private(ip) => {
+                        Action::Block(BlockAction::Hold(DEFAULT_FINAL_BLOCK))
+                    }
+                    _ => outbounds
                         .get(outbound)
                         .cloned()
-                        .unwrap_or_else(|| Action::Direct(FreedomStrategy::AsIs.into()))
+                        .unwrap_or_else(|| Action::Direct(FreedomStrategy::AsIs.into())),
                 },
                 |(action, _)| action.clone(),
             )
@@ -2465,6 +2496,7 @@ impl Router {
         for _ in 0..8 {
             let q = Query {
                 inbound: &current_inbound,
+                inbound_protocol: query.inbound_protocol,
                 inbound_port: query.inbound_port,
                 user: query.user,
                 source: query.source,
@@ -2485,8 +2517,12 @@ impl Router {
                 }
                 _ => {
                     // Loopback keeps the original inbound's protocol, as Xray's does.
+                    let default_final_rule = query
+                        .inbound_protocol
+                        .map(default_final_rule_for_protocol)
+                        .unwrap_or_else(|| self.inbound_default_final_rule(query.inbound));
                     return Decision {
-                        open_private: self.inbound_opens_private(query.inbound),
+                        default_final_rule,
                         ..decision
                     };
                 }
@@ -2494,7 +2530,7 @@ impl Router {
         }
 
         Decision {
-            open_private: false,
+            default_final_rule: DefaultFinalRule::None,
             tag: "loopback".into(),
             action: Action::Block(BlockAction::Drop),
             detour: Detour::Default,
@@ -2682,7 +2718,7 @@ impl Router {
                     if let Some((tag, action)) = balancer.select(&outbounds, obs.as_deref(), source)
                     {
                         return Decision {
-                            open_private: false,
+                            default_final_rule: DefaultFinalRule::None,
                             tag: tag.to_owned(),
                             action: action.clone(),
                             detour: Detour::Rule,
@@ -2690,7 +2726,7 @@ impl Router {
                     }
                 }
                 Decision {
-                    open_private: false,
+                    default_final_rule: DefaultFinalRule::None,
                     tag: format!("balancer:{balancer_tag}"),
                     action: Action::Block(BlockAction::Drop),
                     detour: Detour::Rule,
@@ -2709,7 +2745,7 @@ impl Router {
                 .unwrap_or(Action::Block(BlockAction::Drop))
         };
         Decision {
-            open_private: false,
+            default_final_rule: DefaultFinalRule::None,
             tag: tag.to_owned(),
             action,
             detour,
@@ -3341,6 +3377,7 @@ mod tests {
     fn query<'a>(domain: Option<&'a str>, ip: Option<&str>, port: u16) -> Query<'a> {
         Query {
             inbound: "in",
+            inbound_protocol: None,
             inbound_port: 443,
             user: "alice",
             source: "203.0.113.5:40000".parse().unwrap(),
@@ -3378,7 +3415,7 @@ mod tests {
         assert_eq!(
             r.route(&query(Some("example.com"), None, 443)).await,
             Decision {
-                open_private: false,
+                default_final_rule: DefaultFinalRule::None,
                 tag: "direct".into(),
                 action: Action::Direct(FreedomStrategy::AsIs.into()),
                 detour: Detour::Default,
@@ -3431,7 +3468,7 @@ mod tests {
         assert_eq!(
             blocked,
             Decision {
-                open_private: false,
+                default_final_rule: DefaultFinalRule::None,
                 tag: "warp".into(),
                 action: Action::Block(BlockAction::Drop),
                 detour: Detour::Rule,
@@ -3524,23 +3561,49 @@ mod tests {
             ],
             "outbounds": [{"tag": "plain", "protocol": "freedom"}]
         }));
-        assert!(r.inbound_opens_private("s"));
-        assert!(r.inbound_opens_private("d"));
-        assert!(!r.inbound_opens_private("v"));
-        assert!(!r.inbound_opens_private("ss"));
-        assert!(!r.inbound_opens_private(""));
+        assert_eq!(r.inbound_default_final_rule("s"), DefaultFinalRule::None);
+        assert_eq!(r.inbound_default_final_rule("d"), DefaultFinalRule::None);
+        assert_eq!(
+            r.inbound_default_final_rule("v"),
+            DefaultFinalRule::BlockPrivate
+        );
+        assert_eq!(
+            r.inbound_default_final_rule("ss"),
+            DefaultFinalRule::BlockPrivate
+        );
+        assert_eq!(r.inbound_default_final_rule(""), DefaultFinalRule::None);
         r.set_inbound_protocol("api-added", Some("http"));
-        assert!(r.inbound_opens_private("api-added"));
+        assert_eq!(
+            r.inbound_default_final_rule("api-added"),
+            DefaultFinalRule::None
+        );
+        r.set_inbound_protocol("api-added", Some("vless"));
+        assert_eq!(
+            r.inbound_default_final_rule("api-added"),
+            DefaultFinalRule::BlockPrivate
+        );
         r.set_inbound_protocol("api-added", None);
-        assert!(!r.inbound_opens_private("api-added"));
+        assert_eq!(
+            r.inbound_default_final_rule("api-added"),
+            DefaultFinalRule::None
+        );
         let at = "192.168.1.1:80".parse::<SocketAddr>().unwrap();
         assert!(matches!(
-            r.final_action("plain", Network::Tcp, at, false),
+            r.final_action("plain", Network::Tcp, at, DefaultFinalRule::BlockPrivate),
             Action::Block(_)
         ));
         assert!(matches!(
-            r.final_action("plain", Network::Tcp, at, true),
+            r.final_action("plain", Network::Tcp, at, DefaultFinalRule::None),
             Action::Direct(_)
+        ));
+        assert!(matches!(
+            r.final_action(
+                "plain",
+                Network::Tcp,
+                "1.1.1.1:443".parse().unwrap(),
+                DefaultFinalRule::BlockAll
+            ),
+            Action::Block(_)
         ));
     }
 
@@ -3554,26 +3617,51 @@ mod tests {
         }));
         let at = |s: &str| s.parse::<SocketAddr>().unwrap();
         assert_eq!(
-            r.final_action("direct", Network::Tcp, at("127.0.0.1:8080"), false),
+            r.final_action(
+                "direct",
+                Network::Tcp,
+                at("127.0.0.1:8080"),
+                DefaultFinalRule::BlockPrivate
+            ),
             Action::Direct(FreedomStrategy::AsIs.into())
         );
         assert_eq!(
-            r.final_action("direct", Network::Tcp, at("127.0.0.1:22"), false),
+            r.final_action(
+                "direct",
+                Network::Tcp,
+                at("127.0.0.1:22"),
+                DefaultFinalRule::BlockPrivate
+            ),
             Action::Block(BlockAction::Hold(DEFAULT_FINAL_BLOCK))
         );
         assert_eq!(
-            r.final_action("direct", Network::Udp, at("1.1.1.1:53"), false),
+            r.final_action(
+                "direct",
+                Network::Udp,
+                at("1.1.1.1:53"),
+                DefaultFinalRule::BlockPrivate
+            ),
             Action::Block(BlockAction::Hold(FinalBlock {
                 delay: (30, 90),
                 log: FinalLog::Info
             }))
         );
         assert_eq!(
-            r.final_action("plain", Network::Tcp, at("1.1.1.1:53"), false),
+            r.final_action(
+                "plain",
+                Network::Tcp,
+                at("1.1.1.1:53"),
+                DefaultFinalRule::BlockPrivate
+            ),
             Action::Direct(FreedomStrategy::AsIs.into())
         );
         assert_eq!(
-            r.final_action("plain", Network::Tcp, at("192.168.1.1:80"), false),
+            r.final_action(
+                "plain",
+                Network::Tcp,
+                at("192.168.1.1:80"),
+                DefaultFinalRule::BlockPrivate
+            ),
             Action::Block(BlockAction::Hold(DEFAULT_FINAL_BLOCK))
         );
     }
@@ -3668,7 +3756,7 @@ mod tests {
         assert_eq!(
             r.route(&q).await,
             Decision {
-                open_private: false,
+                default_final_rule: DefaultFinalRule::None,
                 tag: "forbidden".into(),
                 action: Action::Block(BlockAction::Http403),
                 detour: Detour::Rule,
@@ -3679,7 +3767,7 @@ mod tests {
         assert_eq!(
             r.route(&q).await,
             Decision {
-                open_private: false,
+                default_final_rule: DefaultFinalRule::None,
                 tag: "forbidden".into(),
                 action: Action::Block(BlockAction::Http403),
                 detour: Detour::Rule,
@@ -3690,7 +3778,7 @@ mod tests {
         assert_eq!(
             r.route(&q).await,
             Decision {
-                open_private: false,
+                default_final_rule: DefaultFinalRule::None,
                 tag: "blocked".into(),
                 action: Action::Block(BlockAction::Drop),
                 detour: Detour::Rule,
@@ -3701,7 +3789,7 @@ mod tests {
         assert_eq!(
             r.route(&q).await,
             Decision {
-                open_private: false,
+                default_final_rule: DefaultFinalRule::None,
                 tag: "direct".into(),
                 action: Action::Direct(FreedomStrategy::AsIs.into()),
                 detour: Detour::Default,
@@ -3721,7 +3809,7 @@ mod tests {
         assert_eq!(
             r.route(&query(Some("example.com"), None, 80)).await,
             Decision {
-                open_private: false,
+                default_final_rule: DefaultFinalRule::None,
                 tag: "v4only".into(),
                 action: Action::Direct(FreedomStrategy::UseIPv4.into()),
                 detour: Detour::Default,
@@ -3965,7 +4053,7 @@ mod tests {
         let decision = r.route(&q).await;
         assert_eq!(decision.tag, "direct");
         // A VLESS client looped into a socks inbound keeps VLESS's block.
-        assert!(!decision.open_private);
+        assert_eq!(decision.default_final_rule, DefaultFinalRule::BlockPrivate);
 
         q.port = 443;
         let decision = r.route(&q).await;
@@ -4123,5 +4211,103 @@ mod tests {
 
         assert_eq!(r.route(&q).await.tag, "proxy");
         assert_eq!(r.list_rules().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn freedom_default_final_rule_matches_xray_for_untagged_and_reverse_inbounds() {
+        let r = router(json!({
+            "inbounds": [
+                {"protocol": "http"},
+                {"protocol": "tunnel"},
+                {"tag": "proxy-in", "protocol": "vless"}
+            ],
+            "outbounds": [
+                {"protocol": "freedom"},
+                {"tag": "proxied-freedom", "protocol": "freedom", "settings": {"finalRules": [{"action": "block", "ip": ["1.1.1.1"]}]}, "streamSettings": {"sockopt": {"dialerProxy": "direct-hop"}}},
+                {"tag": "direct-hop", "protocol": "freedom"}
+            ]
+        }));
+
+        let loopback: SocketAddr = "127.0.0.1:18090".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.10:80".parse().unwrap();
+        let public: SocketAddr = "1.1.1.1:443".parse().unwrap();
+
+        for proto in ["http", "dokodemo-door", "tunnel", "socks"] {
+            let mut q = query(None, Some("127.0.0.1"), 18090);
+            q.inbound = "";
+            q.inbound_protocol = Some(proto);
+            let decision = r.route(&q).await;
+            assert_eq!(decision.default_final_rule, DefaultFinalRule::None);
+            assert!(matches!(
+                r.final_action(
+                    &decision.tag,
+                    Network::Tcp,
+                    loopback,
+                    decision.default_final_rule
+                ),
+                Action::Direct(_)
+            ));
+            assert!(matches!(
+                r.final_action(
+                    &decision.tag,
+                    Network::Tcp,
+                    lan,
+                    decision.default_final_rule
+                ),
+                Action::Direct(_)
+            ));
+        }
+
+        // Untagged server-side inbound still blocks private destinations.
+        let mut q_vless = query(None, Some("127.0.0.1"), 18090);
+        q_vless.inbound = "";
+        q_vless.inbound_protocol = Some("vless");
+        let decision = r.route(&q_vless).await;
+        assert_eq!(decision.default_final_rule, DefaultFinalRule::BlockPrivate);
+        assert!(matches!(
+            r.final_action(
+                &decision.tag,
+                Network::Tcp,
+                loopback,
+                decision.default_final_rule
+            ),
+            Action::Block(_)
+        ));
+        assert!(matches!(
+            r.final_action(
+                &decision.tag,
+                Network::Tcp,
+                public,
+                decision.default_final_rule
+            ),
+            Action::Direct(_)
+        ));
+
+        // vless-reverse blocks all destinations by default.
+        let mut q_rev = query(None, Some("1.1.1.1"), 443);
+        q_rev.inbound = "";
+        q_rev.inbound_protocol = Some("vless-reverse");
+        let decision = r.route(&q_rev).await;
+        assert_eq!(decision.default_final_rule, DefaultFinalRule::BlockAll);
+        assert!(matches!(
+            r.final_action(
+                &decision.tag,
+                Network::Tcp,
+                public,
+                decision.default_final_rule
+            ),
+            Action::Block(_)
+        ));
+
+        // freedom with dialerProxy ignores finalRules.
+        assert!(matches!(
+            r.final_action(
+                "proxied-freedom",
+                Network::Tcp,
+                public,
+                DefaultFinalRule::None
+            ),
+            Action::Direct(_)
+        ));
     }
 }

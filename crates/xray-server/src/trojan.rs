@@ -266,6 +266,7 @@ where
 
     let route = RouteRequest {
         ctx_tag: &ctx.tag,
+        inbound_protocol: Some(ctx.protocol),
         inbound_port: ctx.port,
         email: &user.email,
         peer,

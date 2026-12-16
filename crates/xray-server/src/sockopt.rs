@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
-use tokio_tfo::{TfoListener, TfoStream};
+#[cfg(not(target_os = "linux"))]
+use tokio_tfo::TfoListener;
+use tokio_tfo::TfoStream;
 
 use crate::config::{SockoptSettings, TproxyMode};
 use crate::raw_sockopt::AsSock;
@@ -38,7 +40,7 @@ pub fn bind_tcp(addr: SocketAddr, sockopt: &SockoptSettings) -> io::Result<TcpLi
     if sockopt.mark != 0 {
         warn("mark", os::set_mark(&socket, sockopt.mark));
     }
-    apply_tcp(&socket, sockopt);
+    apply_tcp(&socket, sockopt, false);
     if let Some(clamp) = sockopt.tcp_window_clamp {
         warn(
             "tcpWindowClamp",
@@ -55,13 +57,24 @@ pub fn bind_tcp(addr: SocketAddr, sockopt: &SockoptSettings) -> io::Result<TcpLi
     socket.bind(&addr.into())?;
     socket.listen(max_backlog())?;
     let listener = std::net::TcpListener::from(socket);
-    // tokio-tfo sets TCP_FASTOPEN (queue 1024) on the socket; the duplicate
-    // descriptor it owns shares the socket, so the option stays.
-    if sockopt.tcp_fast_open.is_some_and(|tfo| tfo > 0) {
-        warn(
-            "tcpFastOpen",
-            TfoListener::from_std(listener.try_clone()?).map(drop),
-        );
+    if let Some(tfo) = sockopt.tcp_fast_open {
+        if tfo != 0 {
+            let queue = if tfo > 0 { tfo } else { 0 };
+            #[cfg(target_os = "linux")]
+            warn(
+                "tcpFastOpen",
+                crate::raw_sockopt::set_tcp_fastopen(&listener, queue),
+            );
+            #[cfg(not(target_os = "linux"))]
+            if queue > 0 {
+                // tokio-tfo sets TCP_FASTOPEN (queue 1024) on the socket; the duplicate
+                // descriptor it owns shares the socket, so the option stays.
+                warn(
+                    "tcpFastOpen",
+                    TfoListener::from_std(listener.try_clone()?).map(drop),
+                );
+            }
+        }
     }
     TcpListener::from_std(listener)
 }
@@ -86,17 +99,34 @@ pub fn apply_dial(socket: &TcpSocket, sockopt: &SockoptSettings) {
     if let Some(iface) = &sockopt.interface {
         warn("interface", os::bind_device(&sock, iface));
     }
-    apply_tcp(&sock, sockopt);
+    apply_tcp(&sock, sockopt, true);
     if let Some(clamp) = sockopt.tcp_window_clamp {
         warn(
             "tcpWindowClamp",
             crate::raw_sockopt::set_tcp_window_clamp(socket, clamp),
         );
     }
-    if sockopt.tcp_fast_open.is_none_or(|tfo| tfo > 0) {
-        let _ = crate::raw_sockopt::set_tcp_fastopen_connect(socket);
+    // Match Go Xray-core `ParseTFOValue()`: unset/0 leaves system default alone,
+    // > 0 enables TCP_FASTOPEN_CONNECT, < 0 explicitly disables it.
+    if let Some(tfo) = sockopt.tcp_fast_open {
+        if tfo > 0 {
+            warn(
+                "tcpFastOpen",
+                crate::raw_sockopt::set_tcp_fastopen_connect(socket, true),
+            );
+        } else if tfo < 0 {
+            warn(
+                "tcpFastOpen",
+                crate::raw_sockopt::set_tcp_fastopen_connect(socket, false),
+            );
+        }
     }
-    apply_custom_sockopts(socket, sockopt, "tcp");
+    let net = if matches!(sock.domain(), Ok(Domain::IPV6)) {
+        "tcp6"
+    } else {
+        "tcp4"
+    };
+    apply_custom_sockopts(socket, sockopt, net);
     if sockopt.tproxy != TproxyMode::Off {
         let transparent =
             os::set_transparent(&sock, true).or_else(|_| os::set_transparent(&sock, false));
@@ -112,7 +142,12 @@ pub fn apply_dial_udp(socket: &impl AsSock, sockopt: &SockoptSettings) {
     if let Some(iface) = &sockopt.interface {
         warn("interface", os::bind_device(&sock, iface));
     }
-    apply_custom_sockopts(socket, sockopt, "udp");
+    let net = if matches!(sock.domain(), Ok(Domain::IPV6)) {
+        "udp6"
+    } else {
+        "udp4"
+    };
+    apply_custom_sockopts(socket, sockopt, net);
     if sockopt.tproxy != TproxyMode::Off {
         let transparent =
             os::set_transparent(&sock, true).or_else(|_| os::set_transparent(&sock, false));
@@ -120,7 +155,7 @@ pub fn apply_dial_udp(socket: &impl AsSock, sockopt: &SockoptSettings) {
     }
 }
 
-/// Connects with TCP Fast Open when it is on: the SYN carries the first write.
+/// Connects with TCP Fast Open when explicitly enabled: the SYN carries the first write.
 pub async fn connect(
     socket: TcpSocket,
     addr: SocketAddr,
@@ -134,29 +169,36 @@ pub async fn connect(
             return Ok(Box::new(stream));
         }
     } else {
-        let _ = crate::raw_sockopt::set_tcp_fastopen_connect(&socket);
+        let sock = SockRef::from(&socket);
+        let keepalive = TcpKeepalive::new()
+            .with_time(Duration::from_secs(45))
+            .with_interval(Duration::from_secs(45));
+        let _ = sock.set_tcp_keepalive(&keepalive);
     }
     let stream = socket.connect(addr).await?;
     set_nodelay(&stream);
     Ok(Box::new(stream))
 }
 
-/// The TCP options Xray sets on both sides. Keepalive: a positive idle or
-/// interval turns it on, otherwise a negative one turns it off.
-fn apply_tcp(sock: &Socket, sockopt: &SockoptSettings) {
+/// The TCP options Xray sets on both sides.
+/// On outbounds keepalive defaults to 45s/45s unless disabled (< 0);
+/// on inbounds it is off unless a positive idle or interval is configured.
+fn apply_tcp(sock: &Socket, sockopt: &SockoptSettings, is_outbound: bool) {
     let idle = sockopt.tcp_keep_alive_idle.unwrap_or(0);
     let interval = sockopt.tcp_keep_alive_interval.unwrap_or(0);
-    if idle > 0 || interval > 0 {
+    if idle < 0 || interval < 0 {
+        warn("keepalive", sock.set_keepalive(false));
+    } else if is_outbound || idle > 0 || interval > 0 {
+        let time_secs = if idle > 0 { idle as u64 } else { 45 };
+        let interval_secs = if interval > 0 { interval as u64 } else { 45 };
         let mut keepalive = TcpKeepalive::new();
-        if idle > 0 {
-            keepalive = keepalive.with_time(Duration::from_secs(idle as u64));
+        if is_outbound || idle > 0 {
+            keepalive = keepalive.with_time(Duration::from_secs(time_secs));
         }
-        if interval > 0 {
-            keepalive = keepalive.with_interval(Duration::from_secs(interval as u64));
+        if is_outbound || interval > 0 {
+            keepalive = keepalive.with_interval(Duration::from_secs(interval_secs));
         }
         warn("keepalive", sock.set_tcp_keepalive(&keepalive));
-    } else if idle < 0 || interval < 0 {
-        warn("keepalive", sock.set_keepalive(false));
     }
     if let Some(name) = &sockopt.tcp_congestion {
         warn("tcpCongestion", os::set_tcp_congestion(sock, name));
@@ -989,5 +1031,90 @@ mod tests {
         let (accepted, _) = listener.accept().await.unwrap();
         drop(stream);
         drop(accepted);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_fast_open_connect_and_custom_sockopt_match_xray_defaults() {
+        const TCP_FASTOPEN_CONNECT: i32 = 30;
+        let listener =
+            bind_tcp("127.0.0.1:0".parse().unwrap(), &SockoptSettings::default()).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // When tcpFastOpen is absent, connect() does NOT turn on TCP_FASTOPEN_CONNECT.
+        let s_none = tokio::net::TcpSocket::new_v4().unwrap();
+        let stream_none = connect(s_none, addr, None).await.unwrap();
+        drop(stream_none);
+        let _ = listener.accept().await.unwrap();
+
+        let s_unset = tokio::net::TcpSocket::new_v4().unwrap();
+        let unset = SockoptSettings {
+            domain_strategy: Some(crate::routing::FreedomStrategy::UseIPv4),
+            ..SockoptSettings::default()
+        };
+        apply_dial(&s_unset, &unset);
+        assert_eq!(
+            crate::raw_sockopt::getsockopt_int(&s_unset, libc::IPPROTO_TCP, TCP_FASTOPEN_CONNECT)
+                .unwrap(),
+            0
+        );
+
+        let s_zero = tokio::net::TcpSocket::new_v4().unwrap();
+        let zero = crate::config::parse_sockopt(&serde_json::json!({"tcpFastOpen": 0}), "test")
+            .unwrap()
+            .unwrap();
+        apply_dial(&s_zero, &zero);
+        assert_eq!(
+            crate::raw_sockopt::getsockopt_int(&s_zero, libc::IPPROTO_TCP, TCP_FASTOPEN_CONNECT)
+                .unwrap(),
+            0
+        );
+
+        let s_off = tokio::net::TcpSocket::new_v4().unwrap();
+        let off = crate::config::parse_sockopt(&serde_json::json!({"tcpFastOpen": false}), "test")
+            .unwrap()
+            .unwrap();
+        apply_dial(&s_off, &off);
+        assert_eq!(
+            crate::raw_sockopt::getsockopt_int(&s_off, libc::IPPROTO_TCP, TCP_FASTOPEN_CONNECT)
+                .unwrap(),
+            0
+        );
+
+        let s_on = tokio::net::TcpSocket::new_v4().unwrap();
+        let on = crate::config::parse_sockopt(&serde_json::json!({"tcpFastOpen": true}), "test")
+            .unwrap()
+            .unwrap();
+        apply_dial(&s_on, &on);
+        assert_eq!(
+            crate::raw_sockopt::getsockopt_int(&s_on, libc::IPPROTO_TCP, TCP_FASTOPEN_CONNECT)
+                .unwrap(),
+            1
+        );
+
+        // Outbound IPv4 socket advertises "tcp4" to customSockopt.
+        let custom_tcp4 = crate::config::parse_sockopt(
+            &serde_json::json!({
+                "customSockopt": [
+                    {
+                        "network": "tcp4",
+                        "level": "6",
+                        "opt": "1",
+                        "value": "1",
+                        "type": "int"
+                    }
+                ]
+            }),
+            "test",
+        )
+        .unwrap()
+        .unwrap();
+        let s_c4 = tokio::net::TcpSocket::new_v4().unwrap();
+        apply_dial(&s_c4, &custom_tcp4);
+        assert_eq!(
+            crate::raw_sockopt::getsockopt_int(&s_c4, libc::IPPROTO_TCP, libc::TCP_NODELAY)
+                .unwrap(),
+            1
+        );
     }
 }

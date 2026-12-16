@@ -675,6 +675,7 @@ pub(crate) async fn start_inbound(
     }
     let ctx = Arc::new(vless::Context {
         tag: inbound.tag.clone(),
+        protocol: inbound.protocol.as_xray_name(),
         port: inbound.port,
         users: RwLock::new(inbound.users.clone()),
         ss_users: RwLock::new(inbound.shadowsocks_users.clone()),
@@ -921,7 +922,7 @@ impl InboundListener {
             #[cfg(unix)]
             Self::Unix { listener, .. } => {
                 let (stream, _) = listener.accept().await?;
-                let peer: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let peer: SocketAddr = "0.0.0.0:0".parse().unwrap();
                 Ok((InboundIo::Unix(stream), peer, None, false))
             }
         }
@@ -2799,6 +2800,7 @@ fn run_test_route(args: &[String]) -> ExitCode {
 
     let query = crate::routing::Query {
         inbound: &inbound,
+        inbound_protocol: None,
         inbound_port: 0,
         user: "",
         source,

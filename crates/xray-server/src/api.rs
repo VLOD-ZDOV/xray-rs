@@ -2053,6 +2053,7 @@ async fn handle_router(method: &str, message: Bytes, router: &Arc<Router>) -> Re
                 };
                 let query = crate::routing::Query {
                     inbound: &rc.inbound_tag,
+                    inbound_protocol: None,
                     inbound_port: rc.local_port as u16,
                     user: &rc.user,
                     source,
@@ -3321,6 +3322,7 @@ mod tests {
         );
         let ctx = Context {
             tag: "test_in".into(),
+            protocol: "vless",
             port: 1234,
             users: std::sync::RwLock::new(Vec::new()),
             hysteria_users: std::sync::RwLock::new(Vec::new()),
@@ -3741,6 +3743,7 @@ mod tests {
         let inbound_manager = Arc::new(InboundManager::new(router.clone()));
         let ctx = Arc::new(Context {
             tag: "vless-in".into(),
+            protocol: "vless",
             port: 443,
             users: std::sync::RwLock::new(vec![crate::config::User {
                 id: [1u8; 16],

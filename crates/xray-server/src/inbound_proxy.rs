@@ -231,6 +231,7 @@ async fn relay_udp(
     let (host, port) = target_to_host_port(&first.target);
     let route = RouteRequest {
         ctx_tag: &ctx.tag,
+        inbound_protocol: Some(ctx.protocol),
         inbound_port: ctx.port,
         email,
         peer,
@@ -312,6 +313,7 @@ where
     }
     let route = RouteRequest {
         ctx_tag: &ctx.tag,
+        inbound_protocol: Some(ctx.protocol),
         inbound_port: ctx.port,
         email,
         peer,
@@ -483,6 +485,7 @@ where
     let (host, port) = target_to_host_port(&request.destination);
     let route = RouteRequest {
         ctx_tag: &ctx.tag,
+        inbound_protocol: Some(ctx.protocol),
         inbound_port: ctx.port,
         email,
         peer,

@@ -670,6 +670,7 @@ impl UserLookupIndex {
 
 pub struct Context {
     pub tag: String,
+    pub protocol: &'static str,
     pub port: u16,
     pub users: RwLock<Vec<User>>,
     pub ss_users: RwLock<Vec<crate::config::ShadowsocksUser>>,
@@ -997,6 +998,7 @@ where
         let info = mux::Info {
             peer,
             tag: ctx.tag.clone(),
+            protocol: ctx.protocol,
             port: ctx.port,
             email: user.email.clone(),
             level: user.level,
@@ -1042,6 +1044,7 @@ where
     };
     let route = RouteRequest {
         ctx_tag: &ctx.tag,
+        inbound_protocol: Some(ctx.protocol),
         inbound_port: ctx.port,
         email: &user.email,
         peer,
@@ -1166,6 +1169,7 @@ where
 
 pub(crate) struct RouteRequest<'a> {
     pub ctx_tag: &'a str,
+    pub inbound_protocol: Option<&'a str>,
     pub inbound_port: u16,
     pub email: &'a str,
     pub peer: SocketAddr,
@@ -1211,6 +1215,7 @@ impl RouteRequest<'_> {
         let proc_cell = std::sync::OnceLock::new();
         let query = Query {
             inbound: self.ctx_tag,
+            inbound_protocol: self.inbound_protocol,
             inbound_port: self.inbound_port,
             user: self.email,
             source: self.peer,
@@ -1292,26 +1297,47 @@ pub(crate) async fn resolve(host: &Host, port: u16) -> io::Result<SocketAddr> {
 pub fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, d] = v4.octets();
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || (a == 100 && (64..128).contains(&b))
                 || a == 0
                 || a >= 224
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0 && (d < 8 || matches!(d, 8..=10 | 170 | 171)))
+                || (a == 192 && b == 0 && c == 2)
+                || (a == 192 && b == 52 && c == 193)
+                || (a == 192 && b == 88 && c == 99 && d == 2)
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_private(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
+            let segs = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
-                || (first & 0xff00) == 0xff00
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xff00) == 0xff00
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0])
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 1)
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] <= 1)
+                || (segs[0] == 0x2001 && segs[1] == 0)
+                || (segs[0] == 0x2001
+                    && segs[1] == 1
+                    && segs[2..7] == [0, 0, 0, 0, 0]
+                    && matches!(segs[7], 1..=3))
+                || (segs[0] == 0x2001 && segs[1] == 2 && segs[2] == 0)
+                || (segs[0] == 0x2001 && segs[1] == 3)
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020)
+                || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0030)
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || segs[0] == 0x2002
+                || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0)
+                || segs[0] == 0x5f00
         }
     }
 }
@@ -1994,8 +2020,13 @@ mod tests {
     fn private_ranges() {
         assert!(is_private("127.0.0.1".parse().unwrap()));
         assert!(is_private("10.1.2.3".parse().unwrap()));
+        assert!(is_private("192.0.2.1".parse().unwrap()));
+        assert!(is_private("198.18.0.1".parse().unwrap()));
+        assert!(is_private("2001:db8::1".parse().unwrap()));
+        assert!(is_private("2002:c000:0204::".parse().unwrap()));
         assert!(is_private("::ffff:192.168.1.1".parse().unwrap()));
         assert!(!is_private("1.1.1.1".parse().unwrap()));
+        assert!(!is_private("2606:4700:4700::1111".parse().unwrap()));
     }
 
     #[tokio::test]
@@ -2021,6 +2052,7 @@ mod tests {
         };
         let route = |sniffing| RouteRequest {
             ctx_tag: "in",
+            inbound_protocol: Some("vless"),
             inbound_port: 443,
             email: "u",
             peer: "203.0.113.5:40000".parse().unwrap(),
@@ -2213,6 +2245,7 @@ mod tests {
         let (_client, server) = tokio::io::duplex(64);
         let ctx = Context {
             tag: "vless-in".into(),
+            protocol: "vless",
             port: 443,
             users: RwLock::new(vec![]),
             hysteria_users: RwLock::new(vec![]),

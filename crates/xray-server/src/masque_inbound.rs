@@ -1032,6 +1032,7 @@ async fn handle_h3_request(
 async fn handle_tcp(tcp: IncomingTcpStream, ctx: Arc<crate::vless::Context>, router: Arc<Router>) {
     let query = Query {
         inbound: &ctx.tag,
+        inbound_protocol: Some("masque"),
         inbound_port: ctx.port,
         user: "",
         source: tcp.src,
@@ -1084,6 +1085,7 @@ async fn handle_tcp(tcp: IncomingTcpStream, ctx: Arc<crate::vless::Context>, rou
 async fn handle_udp(udp: IncomingUdpSession, ctx: Arc<crate::vless::Context>, router: Arc<Router>) {
     let query = Query {
         inbound: &ctx.tag,
+        inbound_protocol: Some("masque"),
         inbound_port: ctx.port,
         user: "",
         source: udp.src,

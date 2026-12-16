@@ -233,6 +233,7 @@ async fn handle_tcp(
     let (user, level) = user_for_source(&users, tcp.src.ip());
     let query = Query {
         inbound: &ctx.tag,
+        inbound_protocol: Some("wireguard"),
         inbound_port: ctx.port,
         user,
         source: tcp.src,
@@ -301,6 +302,7 @@ async fn handle_udp(
     let (user, level) = user_for_source(&users, udp.src.ip());
     let query = Query {
         inbound: &ctx.tag,
+        inbound_protocol: Some("wireguard"),
         inbound_port: ctx.port,
         user,
         source: udp.src,

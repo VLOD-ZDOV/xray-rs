@@ -160,6 +160,7 @@ where
     let (mut host, port) = target_to_host_port(&target);
     let route = RouteRequest {
         ctx_tag: &ctx.tag,
+        inbound_protocol: Some(ctx.protocol),
         inbound_port: ctx.port,
         email,
         peer,
@@ -433,6 +434,7 @@ impl ShadowsocksUdpHandler {
         let (host, port) = target_to_host_port(&init.target);
         let route = RouteRequest {
             ctx_tag: &self.ctx.tag,
+            inbound_protocol: Some(self.ctx.protocol),
             inbound_port: self.ctx.port,
             email: &init.user.email,
             peer: init.peer,
@@ -473,6 +475,7 @@ impl ShadowsocksUdpHandler {
                 let (host, port) = target_to_host_port(&target);
                 let query = Query {
                     inbound: &self.ctx.tag,
+                    inbound_protocol: Some(self.ctx.protocol),
                     inbound_port: self.ctx.port,
                     user: &init.user.email,
                     source: init.peer,
@@ -620,6 +623,7 @@ impl ShadowsocksUdpHandler {
         let (host, port) = target_to_host_port(&initial_target);
         let route = RouteRequest {
             ctx_tag: &self.ctx.tag,
+            inbound_protocol: Some(self.ctx.protocol),
             inbound_port: self.ctx.port,
             email: &user.email,
             peer,
@@ -653,6 +657,7 @@ impl ShadowsocksUdpHandler {
                 let (host, port) = target_to_host_port(&target);
                 let query = Query {
                     inbound: &self.ctx.tag,
+                    inbound_protocol: Some(self.ctx.protocol),
                     inbound_port: self.ctx.port,
                     user: &user.email,
                     source: peer,

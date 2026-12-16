@@ -65,14 +65,31 @@ pub fn set_tcp_quickack(fd: &impl AsSock) -> io::Result<()> {
     }
 }
 
-pub fn set_tcp_fastopen_connect(fd: &impl AsSock) -> io::Result<()> {
+pub fn set_tcp_fastopen(fd: &impl AsSock, queue: i32) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN_CONNECT, 1)
+        setsockopt_int(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, queue)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = fd;
+        let _ = (fd, queue);
+        Ok(())
+    }
+}
+
+pub fn set_tcp_fastopen_connect(fd: &impl AsSock, enable: bool) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        setsockopt_int(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_FASTOPEN_CONNECT,
+            i32::from(enable),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, enable);
         Ok(())
     }
 }

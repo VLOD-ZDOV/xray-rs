@@ -171,6 +171,7 @@ fn end_frame(id: u16, error: bool) -> Bytes {
 pub struct Info {
     pub peer: SocketAddr,
     pub tag: String,
+    pub protocol: &'static str,
     pub port: u16,
     pub email: String,
     pub level: u32,
@@ -278,6 +279,7 @@ where
                     let udp = network == NETWORK_UDP;
                     let route = RouteRequest {
                         ctx_tag: &info.tag,
+                        inbound_protocol: Some(info.protocol),
                         inbound_port: info.port,
                         email: &info.email,
                         peer: info.peer,
