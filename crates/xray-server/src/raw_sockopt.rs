@@ -65,6 +65,7 @@ pub fn set_tcp_quickack(fd: &impl AsSock) -> io::Result<()> {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn set_tcp_fastopen(fd: &impl AsSock, queue: i32) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {

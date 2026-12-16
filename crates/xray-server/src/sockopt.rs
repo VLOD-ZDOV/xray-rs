@@ -121,11 +121,7 @@ pub fn apply_dial(socket: &TcpSocket, sockopt: &SockoptSettings) {
             );
         }
     }
-    let net = if matches!(sock.domain(), Ok(Domain::IPV6)) {
-        "tcp6"
-    } else {
-        "tcp4"
-    };
+    let net = if os::is_ipv6(&sock) { "tcp6" } else { "tcp4" };
     apply_custom_sockopts(socket, sockopt, net);
     if sockopt.tproxy != TproxyMode::Off {
         let transparent =
@@ -142,11 +138,7 @@ pub fn apply_dial_udp(socket: &impl AsSock, sockopt: &SockoptSettings) {
     if let Some(iface) = &sockopt.interface {
         warn("interface", os::bind_device(&sock, iface));
     }
-    let net = if matches!(sock.domain(), Ok(Domain::IPV6)) {
-        "udp6"
-    } else {
-        "udp4"
-    };
+    let net = if os::is_ipv6(&sock) { "udp6" } else { "udp4" };
     apply_custom_sockopts(socket, sockopt, net);
     if sockopt.tproxy != TproxyMode::Off {
         let transparent =
@@ -251,6 +243,9 @@ mod os {
     pub fn set_tcp_user_timeout(sock: &Socket, timeout: Duration) -> io::Result<()> {
         sock.set_tcp_user_timeout(Some(timeout))
     }
+    pub fn is_ipv6(sock: &Socket) -> bool {
+        matches!(sock.domain(), Ok(Domain::IPV6))
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -259,6 +254,13 @@ mod os {
 
     fn unsupported() -> io::Error {
         io::Error::new(io::ErrorKind::Unsupported, "not supported on this platform")
+    }
+    pub fn is_ipv6(sock: &Socket) -> bool {
+        sock.local_addr()
+            .ok()
+            .and_then(|addr| addr.as_socket())
+            .map(|addr| addr.is_ipv6())
+            .unwrap_or_else(|| sock.only_v6().is_ok())
     }
     pub fn mptcp() -> Option<Protocol> {
         crate::log::warn!("sockopt mptcp: not supported on this platform");
