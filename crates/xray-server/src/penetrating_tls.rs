@@ -144,9 +144,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CapturedStream<S> {
 }
 
 enum ServerPenetratingTlsState<S> {
-    Tls(Option<Box<TlsStream<CapturedStream<S>>>>),
+    Tls {
+        stream: Option<Box<TlsStream<CapturedStream<S>>>>,
+        write_direct: bool,
+    },
     ReadDirect {
-        stream: Box<TlsStream<CapturedStream<S>>>,
+        stream: Option<Box<TlsStream<CapturedStream<S>>>>,
+        pending_plaintext: BytesMut,
+    },
+    Direct {
+        stream: CapturedStream<S>,
         pending_plaintext: BytesMut,
     },
 }
@@ -158,16 +165,27 @@ pub struct ServerPenetratingTlsStream<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> ServerPenetratingTlsStream<S> {
     pub fn new(stream: TlsStream<CapturedStream<S>>) -> Self {
         Self {
-            state: ServerPenetratingTlsState::Tls(Some(Box::new(stream))),
+            state: ServerPenetratingTlsState::Tls {
+                stream: Some(Box::new(stream)),
+                write_direct: false,
+            },
         }
     }
 
     /// SNI and ALPN, which select a fallback.
     pub fn handshake_info(&self) -> crate::fallback::TlsInfo {
         let stream = match &self.state {
-            ServerPenetratingTlsState::Tls(Some(stream))
-            | ServerPenetratingTlsState::ReadDirect { stream, .. } => stream,
-            ServerPenetratingTlsState::Tls(None) => return Default::default(),
+            ServerPenetratingTlsState::Tls {
+                stream: Some(stream),
+                ..
+            }
+            | ServerPenetratingTlsState::ReadDirect {
+                stream: Some(stream),
+                ..
+            } => stream,
+            ServerPenetratingTlsState::Tls { stream: None, .. }
+            | ServerPenetratingTlsState::ReadDirect { stream: None, .. }
+            | ServerPenetratingTlsState::Direct { .. } => return Default::default(),
         };
         let conn = stream.get_ref().1;
         crate::fallback::TlsInfo {
@@ -179,8 +197,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerPenetratingTlsStream<S> {
         }
     }
 
+    fn maybe_drop_tls(&mut self) {
+        let can_drop = matches!(
+            &self.state,
+            ServerPenetratingTlsState::ReadDirect {
+                stream: Some(tls),
+                ..
+            } if !tls.get_ref().1.wants_write()
+        );
+        if !can_drop {
+            return;
+        }
+        let ServerPenetratingTlsState::ReadDirect {
+            stream,
+            pending_plaintext,
+        } = &mut self.state
+        else {
+            return;
+        };
+        let Some(tls) = stream.take() else {
+            return;
+        };
+        let pending_plaintext = std::mem::take(pending_plaintext);
+        let (captured, _conn) = (*tls).into_inner();
+        self.state = ServerPenetratingTlsState::Direct {
+            stream: captured,
+            pending_plaintext,
+        };
+    }
+
     fn ensure_read_direct(&mut self) -> io::Result<()> {
-        let ServerPenetratingTlsState::Tls(tls) = &mut self.state else {
+        let write_direct = match &mut self.state {
+            ServerPenetratingTlsState::Tls { write_direct, .. } => *write_direct,
+            ServerPenetratingTlsState::ReadDirect { .. }
+            | ServerPenetratingTlsState::Direct { .. } => return Ok(()),
+        };
+        let ServerPenetratingTlsState::Tls { stream: tls, .. } = &mut self.state else {
             return Ok(());
         };
         let mut tls = tls
@@ -202,10 +254,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerPenetratingTlsStream<S> {
             captured.release_record_alignment();
         }
 
-        self.state = ServerPenetratingTlsState::ReadDirect {
-            stream: tls,
-            pending_plaintext,
-        };
+        if write_direct && !tls.get_ref().1.wants_write() {
+            let (captured, _conn) = (*tls).into_inner();
+            self.state = ServerPenetratingTlsState::Direct {
+                stream: captured,
+                pending_plaintext,
+            };
+        } else {
+            self.state = ServerPenetratingTlsState::ReadDirect {
+                stream: Some(tls),
+                pending_plaintext,
+            };
+        }
         Ok(())
     }
 
@@ -215,22 +275,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerPenetratingTlsStream<S> {
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.ensure_read_direct()?;
-        let ServerPenetratingTlsState::ReadDirect {
-            stream,
-            pending_plaintext,
-        } = &mut self.state
-        else {
-            unreachable!("ensure_read_direct transitions TLS state to read-direct");
-        };
-
-        if !pending_plaintext.is_empty() {
-            let len = output.remaining().min(pending_plaintext.len());
-            output.put_slice(&pending_plaintext.split_to(len));
-            return Poll::Ready(Ok(()));
+        match &mut self.state {
+            ServerPenetratingTlsState::ReadDirect {
+                stream: Some(stream),
+                pending_plaintext,
+            } => {
+                if !pending_plaintext.is_empty() {
+                    let len = output.remaining().min(pending_plaintext.len());
+                    output.put_slice(&pending_plaintext.split_to(len));
+                    if pending_plaintext.is_empty() {
+                        *pending_plaintext = BytesMut::new();
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                let (captured, _) = stream.as_mut().get_mut();
+                Pin::new(captured).poll_read(cx, output)
+            }
+            ServerPenetratingTlsState::Direct {
+                stream,
+                pending_plaintext,
+            } => {
+                if !pending_plaintext.is_empty() {
+                    let len = output.remaining().min(pending_plaintext.len());
+                    output.put_slice(&pending_plaintext.split_to(len));
+                    if pending_plaintext.is_empty() {
+                        *pending_plaintext = BytesMut::new();
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Pin::new(stream).poll_read(cx, output)
+            }
+            ServerPenetratingTlsState::ReadDirect { stream: None, .. } => {
+                Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
+            }
+            ServerPenetratingTlsState::Tls { .. } => {
+                unreachable!("ensure_read_direct transitions TLS state to read-direct");
+            }
         }
-
-        let (captured, _) = stream.as_mut().get_mut();
-        Pin::new(captured).poll_read(cx, output)
     }
 
     fn poll_write_direct_mode(
@@ -238,13 +319,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerPenetratingTlsStream<S> {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if let ServerPenetratingTlsState::Tls { write_direct, .. } = &mut self.state {
+            *write_direct = true;
+        }
+        self.maybe_drop_tls();
         match &mut self.state {
-            ServerPenetratingTlsState::Tls(Some(stream))
-            | ServerPenetratingTlsState::ReadDirect { stream, .. } => {
+            ServerPenetratingTlsState::Tls {
+                stream: Some(stream),
+                ..
+            }
+            | ServerPenetratingTlsState::ReadDirect {
+                stream: Some(stream),
+                ..
+            } => {
                 let (raw_stream, _) = stream.as_mut().get_mut();
                 Pin::new(raw_stream).poll_write(cx, input)
             }
-            ServerPenetratingTlsState::Tls(None) => {
+            ServerPenetratingTlsState::Direct { stream, .. } => Pin::new(stream).poll_write(cx, input),
+            ServerPenetratingTlsState::Tls { stream: None, .. }
+            | ServerPenetratingTlsState::ReadDirect { stream: None, .. } => {
                 Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
             }
         }
@@ -259,11 +352,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ServerPenetratingTlsStream
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match &mut this.state {
-            ServerPenetratingTlsState::Tls(Some(stream)) => Pin::new(stream).poll_read(cx, output),
-            ServerPenetratingTlsState::Tls(None) => {
+            ServerPenetratingTlsState::Tls {
+                stream: Some(stream),
+                ..
+            } => Pin::new(stream).poll_read(cx, output),
+            ServerPenetratingTlsState::Tls { stream: None, .. } => {
                 Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
             }
-            ServerPenetratingTlsState::ReadDirect { .. } => this.poll_read_direct_mode(cx, output),
+            ServerPenetratingTlsState::ReadDirect { .. }
+            | ServerPenetratingTlsState::Direct { .. } => this.poll_read_direct_mode(cx, output),
         }
     }
 }
@@ -276,11 +373,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ServerPenetratingTlsStrea
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         match &mut this.state {
-            ServerPenetratingTlsState::Tls(Some(stream))
-            | ServerPenetratingTlsState::ReadDirect { stream, .. } => {
-                Pin::new(stream).poll_write(cx, input)
+            ServerPenetratingTlsState::Tls {
+                stream: Some(stream),
+                ..
             }
-            ServerPenetratingTlsState::Tls(None) => {
+            | ServerPenetratingTlsState::ReadDirect {
+                stream: Some(stream),
+                ..
+            } => Pin::new(stream).poll_write(cx, input),
+            ServerPenetratingTlsState::Direct { stream, .. } => Pin::new(stream).poll_write(cx, input),
+            ServerPenetratingTlsState::Tls { stream: None, .. }
+            | ServerPenetratingTlsState::ReadDirect { stream: None, .. } => {
                 Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
             }
         }
@@ -293,11 +396,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ServerPenetratingTlsStrea
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         match &mut this.state {
-            ServerPenetratingTlsState::Tls(Some(stream))
-            | ServerPenetratingTlsState::ReadDirect { stream, .. } => {
+            ServerPenetratingTlsState::Tls {
+                stream: Some(stream),
+                ..
+            }
+            | ServerPenetratingTlsState::ReadDirect {
+                stream: Some(stream),
+                ..
+            } => Pin::new(stream).poll_write_vectored(cx, inputs),
+            ServerPenetratingTlsState::Direct { stream, .. } => {
                 Pin::new(stream).poll_write_vectored(cx, inputs)
             }
-            ServerPenetratingTlsState::Tls(None) => {
+            ServerPenetratingTlsState::Tls { stream: None, .. }
+            | ServerPenetratingTlsState::ReadDirect { stream: None, .. } => {
                 Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
             }
         }
@@ -305,20 +416,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ServerPenetratingTlsStrea
 
     fn is_write_vectored(&self) -> bool {
         match &self.state {
-            ServerPenetratingTlsState::Tls(Some(stream))
-            | ServerPenetratingTlsState::ReadDirect { stream, .. } => stream.is_write_vectored(),
-            ServerPenetratingTlsState::Tls(None) => false,
+            ServerPenetratingTlsState::Tls {
+                stream: Some(stream),
+                ..
+            }
+            | ServerPenetratingTlsState::ReadDirect {
+                stream: Some(stream),
+                ..
+            } => stream.is_write_vectored(),
+            ServerPenetratingTlsState::Direct { stream, .. } => stream.is_write_vectored(),
+            ServerPenetratingTlsState::Tls { stream: None, .. }
+            | ServerPenetratingTlsState::ReadDirect { stream: None, .. } => false,
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match &mut this.state {
-            ServerPenetratingTlsState::Tls(Some(stream))
-            | ServerPenetratingTlsState::ReadDirect { stream, .. } => {
-                Pin::new(stream).poll_flush(cx)
+            ServerPenetratingTlsState::Tls {
+                stream: Some(stream),
+                ..
             }
-            ServerPenetratingTlsState::Tls(None) => {
+            | ServerPenetratingTlsState::ReadDirect {
+                stream: Some(stream),
+                ..
+            } => Pin::new(stream).poll_flush(cx),
+            ServerPenetratingTlsState::Direct { stream, .. } => Pin::new(stream).poll_flush(cx),
+            ServerPenetratingTlsState::Tls { stream: None, .. }
+            | ServerPenetratingTlsState::ReadDirect { stream: None, .. } => {
                 Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
             }
         }
@@ -327,11 +452,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ServerPenetratingTlsStrea
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         match &mut this.state {
-            ServerPenetratingTlsState::Tls(Some(stream))
-            | ServerPenetratingTlsState::ReadDirect { stream, .. } => {
-                Pin::new(stream).poll_shutdown(cx)
+            ServerPenetratingTlsState::Tls {
+                stream: Some(stream),
+                ..
             }
-            ServerPenetratingTlsState::Tls(None) => {
+            | ServerPenetratingTlsState::ReadDirect {
+                stream: Some(stream),
+                ..
+            } => Pin::new(stream).poll_shutdown(cx),
+            ServerPenetratingTlsState::Direct { stream, .. } => Pin::new(stream).poll_shutdown(cx),
+            ServerPenetratingTlsState::Tls { stream: None, .. }
+            | ServerPenetratingTlsState::ReadDirect { stream: None, .. } => {
                 Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
             }
         }
@@ -340,7 +471,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ServerPenetratingTlsStrea
 
 impl<S: AsyncRead + AsyncWrite + Unpin> VisionStreamIo for ServerPenetratingTlsStream<S> {
     fn release_record_alignment(&mut self) {
-        if let ServerPenetratingTlsState::Tls(Some(stream)) = &mut self.state {
+        if let ServerPenetratingTlsState::Tls {
+            stream: Some(stream),
+            ..
+        } = &mut self.state
+        {
             let (captured, _) = stream.as_mut().get_mut();
             captured.release_record_alignment();
         }
@@ -364,13 +499,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionStreamIo for ServerPenetratingTlsS
 
     fn poll_flush_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let ServerPenetratingTlsState::Tls { write_direct, .. } = &mut this.state {
+            *write_direct = true;
+        }
+        this.maybe_drop_tls();
         match &mut this.state {
-            ServerPenetratingTlsState::Tls(Some(stream))
-            | ServerPenetratingTlsState::ReadDirect { stream, .. } => {
+            ServerPenetratingTlsState::Tls {
+                stream: Some(stream),
+                ..
+            }
+            | ServerPenetratingTlsState::ReadDirect {
+                stream: Some(stream),
+                ..
+            } => {
                 let (raw_stream, _) = stream.as_mut().get_mut();
                 Pin::new(raw_stream).poll_flush(cx)
             }
-            ServerPenetratingTlsState::Tls(None) => {
+            ServerPenetratingTlsState::Direct { stream, .. } => Pin::new(stream).poll_flush(cx),
+            ServerPenetratingTlsState::Tls { stream: None, .. }
+            | ServerPenetratingTlsState::ReadDirect { stream: None, .. } => {
                 Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
             }
         }
@@ -378,15 +525,122 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionStreamIo for ServerPenetratingTlsS
 
     fn poll_shutdown_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let ServerPenetratingTlsState::Tls { write_direct, .. } = &mut this.state {
+            *write_direct = true;
+        }
+        this.maybe_drop_tls();
         match &mut this.state {
-            ServerPenetratingTlsState::Tls(Some(stream))
-            | ServerPenetratingTlsState::ReadDirect { stream, .. } => {
+            ServerPenetratingTlsState::Tls {
+                stream: Some(stream),
+                ..
+            }
+            | ServerPenetratingTlsState::ReadDirect {
+                stream: Some(stream),
+                ..
+            } => {
                 let (raw_stream, _) = stream.as_mut().get_mut();
                 Pin::new(raw_stream).poll_shutdown(cx)
             }
-            ServerPenetratingTlsState::Tls(None) => {
+            ServerPenetratingTlsState::Direct { stream, .. } => Pin::new(stream).poll_shutdown(cx),
+            ServerPenetratingTlsState::Tls { stream: None, .. }
+            | ServerPenetratingTlsState::ReadDirect { stream: None, .. } => {
                 Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn make_tls_pair() -> (
+        tokio_rustls::TlsAcceptor,
+        tokio_rustls::TlsConnector,
+    ) {
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["test.local".to_owned()]).unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der()).unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        (
+            tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)),
+            tokio_rustls::TlsConnector::from(Arc::new(client_cfg)),
+        )
+    }
+
+    #[tokio::test]
+    async fn drops_server_connection_when_entering_full_direct_mode() {
+        let (acceptor, connector) = make_tls_pair();
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let domain = rustls::pki_types::ServerName::try_from("test.local").unwrap();
+
+        let (server_res, client_res) = tokio::join!(
+            acceptor.accept(CapturedStream::new(server_io)),
+            connector.connect(domain, client_io),
+        );
+        let mut server = ServerPenetratingTlsStream::new(server_res.unwrap());
+        let mut client = client_res.unwrap();
+
+        // Client writes TLS plaintext, then server replies so client drains any NewSessionTicket.
+        client.write_all(b"tls-hello").await.unwrap();
+        client.flush().await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = server.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"tls-hello");
+
+        server.write_all(b"tls-ack").await.unwrap();
+        server.flush().await.unwrap();
+        let mut ack = [0u8; 7];
+        client.read_exact(&mut ack).await.unwrap();
+        assert_eq!(&ack, b"tls-ack");
+
+        let (mut client_raw, _client_conn) = client.into_inner();
+
+        // Transition read to direct, then write to direct -> ServerConnection must be dropped.
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        client_raw.write_all(b"raw-in").await.unwrap();
+        let mut rbuf = ReadBuf::new(&mut buf);
+        assert!(matches!(
+            Pin::new(&mut server).poll_read_direct(&mut cx, &mut rbuf),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(rbuf.filled(), b"raw-in");
+        assert!(matches!(
+            server.state,
+            ServerPenetratingTlsState::ReadDirect { .. }
+        ));
+
+        assert!(matches!(
+            Pin::new(&mut server).poll_write_direct(&mut cx, b"raw-out"),
+            Poll::Ready(Ok(7))
+        ));
+        assert!(matches!(server.state, ServerPenetratingTlsState::Direct { .. }));
+        assert_eq!(server.handshake_info().name, "");
+
+        let mut reply = [0u8; 7];
+        client_raw.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"raw-out");
     }
 }

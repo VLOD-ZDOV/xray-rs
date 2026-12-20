@@ -1,3 +1,20 @@
+#include <mimalloc.h>
+#include <sys/prctl.h>
+
+#ifndef PR_SET_THP_DISABLE
+#define PR_SET_THP_DISABLE 41
+#endif
+
+__attribute__((constructor(102)))
+void xray_mimalloc_init(void) {
+    mi_option_set_default(mi_option_allow_thp, 0);
+    mi_option_set_default(mi_option_purge_delay, 100);
+    mi_option_set_default(mi_option_arena_purge_mult, 2);
+    if (!mi_option_is_enabled(mi_option_allow_thp)) {
+        (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+}
+
 typedef __builtin_va_list va_list;
 #define va_start(v, l) __builtin_va_start(v, l)
 #define va_end(v) __builtin_va_end(v)

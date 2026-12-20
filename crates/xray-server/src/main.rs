@@ -1185,7 +1185,7 @@ impl xray_proxy::vless::VisionStreamIo for InboundIo {
 pub enum InboundStream {
     Plain(httpupgrade::PrefixedStream<InboundIo>),
     Tls(penetrating_tls::ServerPenetratingTlsStream<httpupgrade::PrefixedStream<InboundIo>>),
-    Reality(reality::Tls13Stream<httpupgrade::PrefixedStream<InboundIo>>),
+    Reality(Box<reality::Tls13Stream<httpupgrade::PrefixedStream<InboundIo>>>),
     HttpObfs(http_obfs::PrefixedStream<httpupgrade::PrefixedStream<InboundIo>>),
 }
 
@@ -1297,7 +1297,7 @@ impl xray_proxy::vless::VisionStreamIo for InboundStream {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_read_direct(cx, output),
             Self::Tls(s) => Pin::new(s).poll_read_direct(cx, output),
-            Self::Reality(s) => Pin::new(s).poll_read_direct(cx, output),
+            Self::Reality(s) => Pin::new(&mut **s).poll_read_direct(cx, output),
             Self::HttpObfs(s) => Pin::new(s).poll_read_direct(cx, output),
         }
     }
@@ -1310,7 +1310,7 @@ impl xray_proxy::vless::VisionStreamIo for InboundStream {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_write_direct(cx, input),
             Self::Tls(s) => Pin::new(s).poll_write_direct(cx, input),
-            Self::Reality(s) => Pin::new(s).poll_write_direct(cx, input),
+            Self::Reality(s) => Pin::new(&mut **s).poll_write_direct(cx, input),
             Self::HttpObfs(s) => Pin::new(s).poll_write_direct(cx, input),
         }
     }
@@ -1322,7 +1322,7 @@ impl xray_proxy::vless::VisionStreamIo for InboundStream {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_flush_direct(cx),
             Self::Tls(s) => Pin::new(s).poll_flush_direct(cx),
-            Self::Reality(s) => Pin::new(s).poll_flush_direct(cx),
+            Self::Reality(s) => Pin::new(&mut **s).poll_flush_direct(cx),
             Self::HttpObfs(s) => Pin::new(s).poll_flush_direct(cx),
         }
     }
@@ -1334,7 +1334,7 @@ impl xray_proxy::vless::VisionStreamIo for InboundStream {
         match self.get_mut() {
             Self::Plain(s) => Pin::new(s).poll_shutdown_direct(cx),
             Self::Tls(s) => Pin::new(s).poll_shutdown_direct(cx),
-            Self::Reality(s) => Pin::new(s).poll_shutdown_direct(cx),
+            Self::Reality(s) => Pin::new(&mut **s).poll_shutdown_direct(cx),
             Self::HttpObfs(s) => Pin::new(s).poll_shutdown_direct(cx),
         }
     }
@@ -1412,7 +1412,7 @@ async fn accept_loop(
             if let Some(masks) = tcp_masks {
                 let masked = tokio::time::timeout(
                     handshake_timeout,
-                    tcp_mask::accept(stream, &masks, local, peer),
+                    Box::pin(tcp_mask::accept(stream, &masks, local, peer)),
                 )
                 .await;
                 match masked {
@@ -1431,10 +1431,10 @@ async fn accept_loop(
                 }
             }
             if let Some(reality) = reality {
-                match reality.handle(stream, peer).await {
+                match Box::pin(reality.handle(stream, peer)).await {
                     Ok(Some(tls_stream)) => {
                         dispatch(
-                            InboundStream::Reality(tls_stream),
+                            InboundStream::Reality(Box::new(tls_stream)),
                             peer,
                             local,
                             original,
@@ -1480,8 +1480,11 @@ async fn accept_loop(
                             &acceptor.with_alpn
                         };
                         let captured = penetrating_tls::CapturedStream::new(stream);
-                        match tokio::time::timeout(handshake_timeout, acceptor.accept(captured))
-                            .await
+                        match tokio::time::timeout(
+                            handshake_timeout,
+                            Box::pin(acceptor.accept(captured)),
+                        )
+                        .await
                         {
                             Ok(Ok(tls_stream)) => {
                                 let penetrating =
@@ -1508,7 +1511,7 @@ async fn accept_loop(
                     (None, Some(obfs)) => {
                         match tokio::time::timeout(
                             handshake_timeout,
-                            http_obfs::accept(stream, &obfs),
+                            Box::pin(http_obfs::accept(stream, &obfs)),
                         )
                         .await
                         {

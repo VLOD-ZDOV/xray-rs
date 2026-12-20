@@ -885,7 +885,7 @@ where
 {
     let mut stream = if let Some(enc) = &ctx.vless_encryption {
         let timeout_dur = crate::policy::get().handshake;
-        match timeout(timeout_dur, enc.handshake(stream)).await {
+        match timeout(timeout_dur, Box::pin(enc.handshake(stream))).await {
             Ok(Ok(encrypted)) => MaybeEncrypted::Encrypted(Box::new(encrypted)),
             Ok(Err(e)) => {
                 return Err(io::Error::new(
@@ -944,7 +944,7 @@ where
         Ok(Err(_)) => {
             if let Some(fb) = ctx.fallback_index.find(tls, &buf) {
                 let (r, w) = tokio::io::split(stream);
-                return crate::fallback::serve(r, w, fb, buf, peer, ctx.port).await;
+                return Box::pin(crate::fallback::serve(r, w, fb, buf, peer, ctx.port)).await;
             }
             stream.close_on_error(1000).await;
             return Err(io::Error::new(
@@ -961,6 +961,7 @@ where
         }
     };
     let mut early = buf.split_off(header_len);
+    drop(buf);
 
     let user_has_reverse = user.reverse.is_some();
     if user_has_reverse && request.command != Command::Reverse {
@@ -1013,7 +1014,7 @@ where
             let client =
                 VisionStream::new(PrefixedStreamIo::new(stream, early), user.id, user.testseed);
             let (mut r, mut w) = tokio::io::split(client);
-            return mux::serve(&mut r, &mut w, &info).await;
+            return Box::pin(mux::serve(&mut r, &mut w, &info)).await;
         }
         stream.write_all(&[request.version, 0]).await?;
         stream.flush().await?;
@@ -1023,7 +1024,7 @@ where
             pos: 0,
             inner: &mut r,
         };
-        return mux::serve(&mut reader, &mut w, &info).await;
+        return Box::pin(mux::serve(&mut reader, &mut w, &info)).await;
     }
     let network = if request.command == Command::Tcp {
         Network::Tcp
@@ -1087,8 +1088,13 @@ where
                 let vision_client = VisionStream::new(client_stream, user.id, user.testseed);
                 let (mut client_r, mut client_w) = tokio::io::split(vision_client);
 
-                let target =
-                    outbound::connect(&ctx.router, &decision, &request.host, request.port).await?;
+                let target = Box::pin(outbound::connect(
+                    &ctx.router,
+                    &decision,
+                    &request.host,
+                    request.port,
+                ))
+                .await?;
                 let (mut target_r, mut target_w) = tokio::io::split(target);
 
                 let activity = Activity::new();
@@ -1112,11 +1118,17 @@ where
                 )
                 .await
             } else {
-                let target =
-                    outbound::connect(&ctx.router, &decision, &request.host, request.port).await?;
+                let target = Box::pin(outbound::connect(
+                    &ctx.router,
+                    &decision,
+                    &request.host,
+                    request.port,
+                ))
+                .await?;
                 let (mut target_r, mut target_w) = tokio::io::split(target);
                 target_w.write_all(&early).await?;
                 traffic.up(early.len());
+                drop(early);
                 stream.write_all(&[request.version, 0]).await?;
                 stream.flush().await?;
 
@@ -1156,12 +1168,12 @@ where
                 pos: 0,
                 inner: &mut uplink,
             };
-            relay_policy(
+            Box::pin(relay_policy(
                 udp_up(reader, &link, &activity, &traffic),
                 udp_down(&link, &mut downlink, &activity, &traffic),
                 &activity,
                 user_policy,
-            )
+            ))
             .await
         }
     }
@@ -1433,7 +1445,7 @@ where
 
 /// A pool of reusable memory buffers for stream copying to avoid heap churn.
 static BUFFER_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
-const MAX_POOLED_BUFFERS: usize = 128;
+const MAX_POOLED_BUFFERS: usize = 32;
 
 pub(crate) struct PooledBuffer {
     pub(crate) buf: Vec<u8>,
@@ -1449,6 +1461,7 @@ impl PooledBuffer {
                     buf.resize(target_cap, 0);
                     return Self { buf };
                 }
+                pool.push(buf);
             }
         }
         Self {
@@ -1459,7 +1472,7 @@ impl PooledBuffer {
 
 impl Drop for PooledBuffer {
     fn drop(&mut self) {
-        if self.buf.capacity() <= 256 * 1024 {
+        if self.buf.capacity() <= 32 * 1024 {
             if let Ok(mut pool) = BUFFER_POOL.lock() {
                 if pool.len() < MAX_POOLED_BUFFERS {
                     pool.push(std::mem::take(&mut self.buf));
@@ -1836,8 +1849,6 @@ async fn udp_up<R: AsyncRead + Unpin>(
     activity: &Activity,
     traffic: &Traffic,
 ) -> io::Result<()> {
-    let mut pooled = PooledBuffer::acquire(65535);
-    let packet = &mut pooled.buf;
     loop {
         let mut len = [0u8; 2];
         match reader.read_exact(&mut len).await {
@@ -1847,8 +1858,10 @@ async fn udp_up<R: AsyncRead + Unpin>(
             }
         }
         let len = u16::from_be_bytes(len) as usize;
-        reader.read_exact(&mut packet[..len]).await?;
-        link.send(&packet[..len]).await?;
+        let mut pooled = PooledBuffer::acquire(len);
+        reader.read_exact(&mut pooled.buf[..len]).await?;
+        link.send(&pooled.buf[..len]).await?;
+        drop(pooled);
         traffic.up(len);
         activity.touch();
     }
@@ -1860,13 +1873,12 @@ async fn udp_down<W: AsyncWrite + Unpin>(
     activity: &Activity,
     traffic: &Traffic,
 ) -> io::Result<()> {
-    let mut pooled = PooledBuffer::acquire(2 + 65535);
-    let packet = &mut pooled.buf;
     loop {
-        let n = link.recv(&mut packet[2..]).await?;
+        let (mut pooled, n) = link.recv_pooled().await?;
         traffic.down(n);
-        packet[..2].copy_from_slice(&(n as u16).to_be_bytes());
-        writer.write_all(&packet[..2 + n]).await?;
+        pooled.buf[..2].copy_from_slice(&(n as u16).to_be_bytes());
+        writer.write_all(&pooled.buf[..2 + n]).await?;
+        drop(pooled);
         writer.flush().await?;
         activity.touch();
     }

@@ -1290,7 +1290,6 @@ impl RealityServer {
             raw_read_buf: Vec::new(),
             write_buf: Vec::new(),
             write_buf_pos: 0,
-            scratch_buf: Vec::with_capacity(16384 + 256),
             handshake: Box::new(crate::fallback::TlsInfo::new(
                 &xray_transport::reality::parse_reality_client_hello(client_hello_payload)
                     .ok()
@@ -1708,12 +1707,12 @@ impl AeadCipher {
         Ok(())
     }
 
-    pub(crate) fn decrypt_in_place(
+    pub(crate) fn decrypt_slice_in_place(
         &self,
         nonce: &[u8; 12],
         ad: &[u8],
-        buffer: &mut Vec<u8>,
-    ) -> Result<(), io::Error> {
+        buffer: &mut [u8],
+    ) -> Result<usize, io::Error> {
         let out = self
             .0
             .open_in_place(
@@ -1722,7 +1721,36 @@ impl AeadCipher {
                 buffer,
             )
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "TLS 1.3 decrypt failed"))?;
-        let len = out.len();
+        Ok(out.len())
+    }
+
+    pub(crate) fn encrypt_at_offset_in_place(
+        &self,
+        nonce: &[u8; 12],
+        ad: &[u8],
+        buffer: &mut Vec<u8>,
+        offset: usize,
+    ) -> Result<(), io::Error> {
+        let tag = self
+            .0
+            .seal_in_place_separate_tag(
+                aws_lc_rs::aead::Nonce::assume_unique_for_key(*nonce),
+                aws_lc_rs::aead::Aad::from(ad),
+                &mut buffer[offset..],
+            )
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "AEAD encrypt failed"))?;
+        buffer.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decrypt_in_place(
+        &self,
+        nonce: &[u8; 12],
+        ad: &[u8],
+        buffer: &mut Vec<u8>,
+    ) -> Result<(), io::Error> {
+        let len = self.decrypt_slice_in_place(nonce, ad, buffer)?;
         buffer.truncate(len);
         Ok(())
     }
@@ -1744,11 +1772,24 @@ pub struct Tls13Stream<S> {
     raw_read_buf: Vec<u8>,
     write_buf: Vec<u8>,
     write_buf_pos: usize,
-    scratch_buf: Vec<u8>,
     handshake: Box<crate::fallback::TlsInfo>,
 }
 
 impl<S> Tls13Stream<S> {
+    fn release_empty_buffers(&mut self) {
+        if self.read_buf_pos >= self.read_buf.len() && self.read_buf.capacity() > 0 {
+            self.read_buf = Vec::new();
+            self.read_buf_pos = 0;
+        }
+        if self.raw_read_buf.is_empty() && self.raw_read_buf.capacity() > 0 {
+            self.raw_read_buf = Vec::new();
+        }
+        if self.write_buf_pos >= self.write_buf.len() && self.write_buf.capacity() > 0 {
+            self.write_buf = Vec::new();
+            self.write_buf_pos = 0;
+        }
+    }
+
     /// SNI and ALPN, which select a fallback.
     pub fn handshake_info(&self) -> crate::fallback::TlsInfo {
         (*self.handshake).clone()
@@ -1837,7 +1878,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                 buf.put_slice(&this.read_buf[this.read_buf_pos..this.read_buf_pos + to_copy]);
                 this.read_buf_pos += to_copy;
                 if this.read_buf_pos == this.read_buf.len() {
-                    this.read_buf.clear();
+                    this.read_buf = Vec::new();
                     this.read_buf_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -1866,7 +1907,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                         }
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {
+                        this.release_empty_buffers();
+                        return Poll::Pending;
+                    }
                 }
             }
 
@@ -1888,8 +1932,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
             // Read record payload
             if this.raw_read_buf.len() < total_len {
                 let needed = total_len - this.raw_read_buf.len();
-                let mut chunk = vec![0u8; needed];
-                let mut chunk_buf = ReadBuf::new(&mut chunk);
+                let mut chunk = [0u8; 16384 + 256];
+                let mut chunk_buf = ReadBuf::new(&mut chunk[..needed]);
                 match Pin::new(&mut this.inner).poll_read(cx, &mut chunk_buf) {
                     Poll::Ready(Ok(())) => {
                         let n = chunk_buf.filled().len();
@@ -1899,17 +1943,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                                 "truncated TLS record payload",
                             )));
                         }
+                        if this.raw_read_buf.capacity() < total_len {
+                            this.raw_read_buf
+                                .reserve_exact(total_len - this.raw_read_buf.len());
+                        }
                         this.raw_read_buf.extend_from_slice(chunk_buf.filled());
                         if this.raw_read_buf.len() < total_len {
                             continue;
                         }
                     }
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {
+                        this.release_empty_buffers();
+                        return Poll::Pending;
+                    }
                 }
             }
 
-            // Decrypt complete record
+            // Decrypt complete record in place
             let nonce = compute_nonce(&this.client_app_iv, this.client_seq);
             this.client_seq += 1;
 
@@ -1920,19 +1971,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                 this.raw_read_buf[3],
                 this.raw_read_buf[4],
             ];
-            let ciphertext = &this.raw_read_buf[5..total_len];
-            this.scratch_buf.clear();
-            this.scratch_buf.extend_from_slice(ciphertext);
-            this.client_cipher
-                .decrypt_in_place(&nonce, &header, &mut this.scratch_buf)
+            let pt_len = this
+                .client_cipher
+                .decrypt_slice_in_place(&nonce, &header, &mut this.raw_read_buf[5..total_len])
                 .map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "TLS 1.3 decrypt failed")
                 })?;
 
-            this.raw_read_buf.drain(..total_len);
-
-            let mut end = this.scratch_buf.len();
-            while end > 0 && this.scratch_buf[end - 1] == 0 {
+            let mut end = pt_len;
+            while end > 0 && this.raw_read_buf[5 + end - 1] == 0 {
                 end -= 1;
             }
             if end == 0 {
@@ -1941,17 +1988,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                     "TLS 1.3 record has no content type",
                 )));
             }
-            let content_type = this.scratch_buf[end - 1];
-            let data = &this.scratch_buf[..end - 1];
+            let content_type = this.raw_read_buf[5 + end - 1];
+            let data_end = 5 + end - 1;
 
             match content_type {
                 0x17 => {
-                    this.read_buf.extend_from_slice(data);
-                    this.read_buf_pos = 0;
-                    // Loop to serve to caller
+                    let data = &this.raw_read_buf[5..data_end];
+                    let direct = std::cmp::min(buf.remaining(), data.len());
+                    if direct > 0 {
+                        buf.put_slice(&data[..direct]);
+                    }
+                    if direct < data.len() {
+                        this.read_buf.extend_from_slice(&data[direct..]);
+                        this.read_buf_pos = 0;
+                    }
+                    if total_len == this.raw_read_buf.len() {
+                        this.raw_read_buf.clear();
+                    } else {
+                        this.raw_read_buf.drain(..total_len);
+                    }
+                    if direct > 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    // Caller passed a zero-remaining buffer or record was empty; loop.
                 }
                 0x15 => {
-                    if data.len() >= 2 && data[1] == 0x00 {
+                    let data = &this.raw_read_buf[5..data_end];
+                    let is_close_notify = data.len() >= 2 && data[1] == 0x00;
+                    if total_len == this.raw_read_buf.len() {
+                        this.raw_read_buf.clear();
+                    } else {
+                        this.raw_read_buf.drain(..total_len);
+                    }
+                    if is_close_notify {
                         // close_notify
                         return Poll::Ready(Ok(()));
                     }
@@ -1961,17 +2030,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                     )));
                 }
                 0x16 => {
-                    if data.len() >= 4 && data[0] == 0x18 {
+                    let data = &this.raw_read_buf[5..data_end];
+                    let msg_type = data.first().copied().unwrap_or(0);
+                    let key_update_req = if data.len() >= 4 && data[0] == 0x18 {
                         let len = ((data[1] as usize) << 16)
                             | ((data[2] as usize) << 8)
                             | (data[3] as usize);
-                        if len != 1 || data.len() < 5 {
+                        Some((len, data.len(), data.get(4).copied()))
+                    } else {
+                        None
+                    };
+                    if total_len == this.raw_read_buf.len() {
+                        this.raw_read_buf.clear();
+                    } else {
+                        this.raw_read_buf.drain(..total_len);
+                    }
+
+                    if let Some((len, data_len, req_byte)) = key_update_req {
+                        if len != 1 || data_len < 5 {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "invalid KeyUpdate handshake length",
                             )));
                         }
-                        let request_update = data[4];
+                        let request_update = req_byte.unwrap_or(0);
                         if request_update > 1 {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -2018,13 +2100,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Tls13Stream<S> {
                         continue;
                     }
 
-                    let msg_type = data.first().copied().unwrap_or(0);
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("unexpected post-handshake record type: 0x{msg_type:02x}"),
                     )));
                 }
                 other => {
+                    if total_len == this.raw_read_buf.len() {
+                        this.raw_read_buf.clear();
+                    } else {
+                        this.raw_read_buf.drain(..total_len);
+                    }
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("unexpected content type: 0x{other:02x}"),
@@ -2071,16 +2157,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
         let nonce = compute_nonce(&this.server_app_iv, this.server_seq);
         this.server_seq += 1;
 
-        this.scratch_buf.clear();
-        this.scratch_buf.extend_from_slice(chunk);
-        this.scratch_buf.push(0x17); // ApplicationData content type
-        this.server_cipher
-            .encrypt_in_place(&nonce, &header, &mut this.scratch_buf)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "AEAD encrypt failed"))?;
-
+        let needed = 5 + chunk_size + 1 + 16;
         this.write_buf.clear();
+        if this.write_buf.capacity() < needed {
+            this.write_buf.reserve_exact(needed);
+        }
         this.write_buf.extend_from_slice(&header);
-        this.write_buf.extend_from_slice(&this.scratch_buf);
+        this.write_buf.extend_from_slice(chunk);
+        this.write_buf.push(0x17); // ApplicationData content type
+        this.server_cipher
+            .encrypt_at_offset_in_place(&nonce, &header, &mut this.write_buf, 5)?;
         this.write_buf_pos = 0;
 
         while this.write_buf_pos < this.write_buf.len() {
@@ -2119,6 +2205,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
                 Poll::Pending => return Poll::Pending,
             }
         }
+        if this.write_buf_pos >= this.write_buf.len() && this.write_buf.capacity() > 0 {
+            this.write_buf = Vec::new();
+            this.write_buf_pos = 0;
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
@@ -2142,7 +2232,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionStreamIo for Tls13Stream<S> {
             output.put_slice(&this.read_buf[this.read_buf_pos..this.read_buf_pos + to_copy]);
             this.read_buf_pos += to_copy;
             if this.read_buf_pos == this.read_buf.len() {
-                this.read_buf.clear();
+                this.read_buf = Vec::new();
                 this.read_buf_pos = 0;
             }
             return Poll::Ready(Ok(()));
@@ -2152,7 +2242,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionStreamIo for Tls13Stream<S> {
             let to_copy = std::cmp::min(output.remaining(), this.raw_read_buf.len());
             output.put_slice(&this.raw_read_buf[..to_copy]);
             this.raw_read_buf.drain(..to_copy);
+            if this.raw_read_buf.is_empty() {
+                this.raw_read_buf = Vec::new();
+            }
             return Poll::Ready(Ok(()));
+        } else if this.raw_read_buf.capacity() > 0 {
+            this.raw_read_buf = Vec::new();
         }
 
         Pin::new(&mut this.inner).poll_read(cx, output)
@@ -2170,7 +2265,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionStreamIo for Tls13Stream<S> {
                 Poll::Ready(Ok(n)) => {
                     this.write_buf_pos += n;
                     if this.write_buf_pos == this.write_buf.len() {
-                        this.write_buf.clear();
+                        this.write_buf = Vec::new();
                         this.write_buf_pos = 0;
                         break;
                     }
@@ -2178,6 +2273,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VisionStreamIo for Tls13Stream<S> {
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => return Poll::Pending,
             }
+        }
+        if this.write_buf.capacity() > 0 {
+            this.write_buf = Vec::new();
+            this.write_buf_pos = 0;
         }
         Pin::new(&mut this.inner).poll_write(cx, input)
     }
@@ -2429,7 +2528,6 @@ mod tests {
             raw_read_buf: Vec::new(),
             write_buf: Vec::new(),
             write_buf_pos: 0,
-            scratch_buf: Vec::new(),
             handshake: Box::default(),
         };
 
@@ -2474,7 +2572,6 @@ mod tests {
             raw_read_buf: Vec::new(),
             write_buf: Vec::new(),
             write_buf_pos: 0,
-            scratch_buf: Vec::new(),
             handshake: Box::default(),
         };
 
@@ -2526,7 +2623,6 @@ mod tests {
             raw_read_buf: Vec::new(),
             write_buf: Vec::new(),
             write_buf_pos: 0,
-            scratch_buf: Vec::new(),
             handshake: Box::default(),
         };
 
@@ -2605,5 +2701,107 @@ mod tests {
             .unwrap();
         assert_eq!(srv_app_pt.last(), Some(&0x17));
         assert_eq!(&srv_app_pt[..srv_app_pt.len() - 1], b"pong from server");
+    }
+
+    #[tokio::test]
+    async fn test_tls13_stream_releases_idle_and_direct_buffers() {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let cipher = CipherType::Aes128Gcm;
+        let client_secret = vec![1u8; 32];
+        let server_secret = vec![2u8; 32];
+        let client_key = hkdf_expand_label(cipher, &client_secret, "key", &[], 16);
+        let server_key = hkdf_expand_label(cipher, &server_secret, "key", &[], 16);
+        let client_iv = [3u8; 12];
+        let server_iv = [4u8; 12];
+
+        let mut stream = Tls13Stream {
+            inner: server_io,
+            cipher,
+            client_app_secret: client_secret,
+            client_app_iv: client_iv,
+            client_seq: 0,
+            client_cipher: AeadCipher::new(cipher, &client_key),
+            server_app_secret: server_secret,
+            server_app_iv: server_iv,
+            server_seq: 0,
+            server_cipher: AeadCipher::new(cipher, &server_key),
+            read_buf: Vec::new(),
+            read_buf_pos: 0,
+            raw_read_buf: Vec::new(),
+            write_buf: Vec::new(),
+            write_buf_pos: 0,
+            handshake: Box::default(),
+        };
+
+        let (mut client_r, mut client_w) = tokio::io::split(client_io);
+
+        // Round-trip a record whose payload exceeds the read buffer so read_buf is used too.
+        let payload = vec![0x42u8; 512];
+        let mut plain = payload.clone();
+        plain.push(0x17);
+        let nonce = compute_nonce(&client_iv, 0);
+        let ct_len = plain.len() + 16;
+        let hdr = [0x17, 0x03, 0x03, (ct_len >> 8) as u8, (ct_len & 0xff) as u8];
+        let ct = AeadCipher::new(cipher, &client_key)
+            .encrypt(&nonce, &hdr, &plain)
+            .unwrap();
+        client_w.write_all(&hdr).await.unwrap();
+        client_w.write_all(&ct).await.unwrap();
+
+        let mut small = [0u8; 128];
+        let mut got = Vec::new();
+        while got.len() < payload.len() {
+            let n = stream.read(&mut small).await.unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&small[..n]);
+        }
+        assert_eq!(got, payload);
+        assert_eq!(stream.read_buf.capacity(), 0);
+
+        // Next read hits Poll::Pending, which must release raw_read_buf.
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pending_buf = ReadBuf::new(&mut small);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read(&mut cx, &mut pending_buf),
+            Poll::Pending
+        ));
+        assert_eq!(stream.raw_read_buf.capacity(), 0);
+
+        // Write + flush must release write_buf.
+        stream.write_all(b"hello world").await.unwrap();
+        stream.flush().await.unwrap();
+        assert_eq!(stream.write_buf.capacity(), 0);
+
+        let mut srv_hdr = [0u8; 5];
+        client_r.read_exact(&mut srv_hdr).await.unwrap();
+        let srv_len = u16::from_be_bytes([srv_hdr[3], srv_hdr[4]]) as usize;
+        let mut srv_ct = vec![0u8; srv_len];
+        client_r.read_exact(&mut srv_ct).await.unwrap();
+        let srv_pt = AeadCipher::new(cipher, &server_key)
+            .decrypt(&compute_nonce(&server_iv, 0), &srv_hdr, &srv_ct)
+            .unwrap();
+        assert_eq!(srv_pt, b"hello world\x17");
+
+        // Verify direct mode also drops leftover empty capacities.
+        stream.raw_read_buf.reserve(64);
+        stream.write_buf.reserve(64);
+        client_w.write_all(b"raw").await.unwrap();
+        let mut raw_out = ReadBuf::new(&mut small);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_read_direct(&mut cx, &mut raw_out),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(raw_out.filled(), b"raw");
+        assert_eq!(stream.raw_read_buf.capacity(), 0);
+
+        assert!(matches!(
+            Pin::new(&mut stream).poll_write_direct(&mut cx, b"raw-reply"),
+            Poll::Ready(Ok(9))
+        ));
+        assert_eq!(stream.write_buf.capacity(), 0);
+        let mut reply = [0u8; 9];
+        client_r.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"raw-reply");
     }
 }

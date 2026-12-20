@@ -678,6 +678,32 @@ impl UdpLink {
             Self::Dns(session) => session.recv(buf).await,
         }
     }
+
+    pub async fn recv_pooled(&self) -> io::Result<(crate::vless::PooledBuffer, usize)> {
+        match self {
+            Self::Direct(socket) => loop {
+                socket.readable().await?;
+                let mut pooled = crate::vless::PooledBuffer::acquire(2 + 65535);
+                match socket.try_recv(&mut pooled.buf[2..]) {
+                    Ok(n) => return Ok((pooled, n)),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+            },
+            Self::Wireguard(session) | Self::Masque(session) => {
+                let packet = session.recv().await.map_err(to_io)?;
+                let mut pooled = crate::vless::PooledBuffer::acquire(2 + packet.len());
+                let n = packet.len().min(pooled.buf.len() - 2);
+                pooled.buf[2..2 + n].copy_from_slice(&packet[..n]);
+                Ok((pooled, n))
+            }
+            _ => {
+                let mut pooled = crate::vless::PooledBuffer::acquire(2 + 65535);
+                let n = self.recv(&mut pooled.buf[2..]).await?;
+                Ok((pooled, n))
+            }
+        }
+    }
 }
 
 /// A WireGuard UDP flow and the task forwarding its replies.
