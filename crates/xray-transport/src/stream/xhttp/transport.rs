@@ -630,6 +630,7 @@ impl XhttpTransport {
             XhttpMode::StreamOne => self.open_stream_one(client, usages, dial).await,
             XhttpMode::StreamUp => self.open_stream_up(client, usages, dial, &down).await,
             XhttpMode::PacketUp => self.open_packet_up(client, usages, dial, &down).await,
+            XhttpMode::PacketDown => self.open_packet_down(client, usages, dial, &down).await,
         };
         if result.is_err() {
             selected.mark_closed();
@@ -859,6 +860,238 @@ impl XhttpTransport {
             connection_activity,
             usage,
         )))
+    }
+
+    async fn open_packet_down(
+        &self,
+        client: Arc<XmuxClient>,
+        usage: FlowUsage,
+        dial: XhttpModeDial,
+        down: &DownloadContext<'_>,
+    ) -> Result<BoxedTransportStream, XhttpTransportError> {
+        let session = self.new_session_id()?;
+        let failure = Arc::new(SharedFailure::new());
+
+        let max_packet = usize::try_from(self.draw(self.config.max_each_post_bytes)?)
+            .map_err(|_| XhttpTransportError::PacketSizeTooLarge)?;
+        let response_cap = usize::try_from(self.config.max_buffered_posts)
+            .map_err(|_| XhttpTransportError::WorkerLimitTooLarge)?
+            .clamp(PACKET_RESPONSE_CAP_FALLBACK, MAX_PACKET_RESPONSE_TASKS);
+        let (uplink, worker_input) = packet_pipe(max_packet);
+        let up_worker_failure = Arc::clone(&failure);
+        let up_response_failure = Arc::clone(&failure);
+        let up_transport = self.clone();
+        let up_session = session.clone();
+        let up_worker = tokio::spawn(async move {
+            if let Err(error) = up_transport
+                .run_packet_worker(PacketWorkerContext {
+                    input: worker_input,
+                    session: up_session,
+                    response_cap,
+                    upload_client: client,
+                    dial,
+                    failure: up_response_failure,
+                })
+                .await
+            {
+                up_worker_failure.record_error(&error);
+            }
+        });
+
+        let (down_write, down_read) = tokio::io::duplex(256 * 1024);
+        let down_transport = down.transport.clone();
+        let down_client = Arc::clone(&down.client);
+        let down_dial = down.dial.clone();
+        let down_failure = Arc::clone(&failure);
+        let down_worker = tokio::spawn(async move {
+            if let Err(error) = down_transport
+                .run_packet_down_worker(down_write, session, down_client, down_dial)
+                .await
+            {
+                down_failure.record_error(&error);
+            }
+        });
+
+        Ok(Box::new(XhttpLogicalStream::new(
+            Box::new(down_read),
+            Box::new(uplink),
+            failure,
+            vec![up_worker, down_worker],
+            Vec::new(),
+            usage,
+        )))
+    }
+
+    async fn run_packet_down_worker(
+        &self,
+        mut output: tokio::io::DuplexStream,
+        session: String,
+        client: Arc<XmuxClient>,
+        dial: XhttpModeDial,
+    ) -> Result<(), XhttpTransportError> {
+        use tokio::io::AsyncWriteExt;
+
+        const MAX_CHUNK_BODY: usize = 2 * 1024 * 1024;
+        const MAX_RETRIES: usize = 5;
+        const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+        let mut down_seq = 0u64;
+        loop {
+            let mut last_err: Option<XhttpTransportError> = None;
+            let mut received = None;
+            for attempt in 0..MAX_RETRIES {
+                let fetch = tokio::time::timeout(
+                    FETCH_TIMEOUT,
+                    self.fetch_packet_down_chunk(
+                        &session,
+                        down_seq,
+                        &client,
+                        &dial,
+                        MAX_CHUNK_BODY,
+                    ),
+                )
+                .await;
+                match fetch {
+                    Ok(Ok(res)) => {
+                        received = Some(res);
+                        break;
+                    }
+                    Ok(Err(err)) if is_fatal_packet_down_error(&err) => {
+                        return Err(err);
+                    }
+                    Ok(Err(err)) => {
+                        client.mark_closed();
+                        last_err = Some(err);
+                    }
+                    Err(_) => {
+                        client.mark_closed();
+                        last_err = Some(XhttpTransportError::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "packet-down chunk fetch timed out",
+                        )));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100 * (attempt as u64 + 1))).await;
+            }
+            let Some((bytes, is_eof)) = received else {
+                return Err(last_err.unwrap_or_else(|| {
+                    XhttpTransportError::Io(io::Error::other("packet-down retries exhausted"))
+                }));
+            };
+            if is_eof {
+                if !bytes.is_empty() {
+                    let _ = output.write_all(&bytes).await;
+                }
+                let _ = output.shutdown().await;
+                return Ok(());
+            }
+            if bytes.is_empty() {
+                // Idle long-poll timeout: re-request the same sequence number.
+                continue;
+            }
+            if output.write_all(&bytes).await.is_err() {
+                return Ok(());
+            }
+            down_seq += 1;
+        }
+    }
+
+    async fn fetch_packet_down_chunk(
+        &self,
+        session: &str,
+        down_seq: u64,
+        client: &Arc<XmuxClient>,
+        dial: &XhttpModeDial,
+        max_body: usize,
+    ) -> Result<(Vec<u8>, bool), XhttpTransportError> {
+        use tokio::io::AsyncReadExt;
+
+        let mut prepared = self.compose_packet(session, &down_seq.to_string(), Vec::new())?;
+        prepared.request.method = "GET".to_owned();
+        prepared.request.headers.set("X-Xhttp-Down", "1");
+        prepared
+            .request
+            .headers
+            .set("X-Xhttp-Ack", &down_seq.to_string());
+        let auto_gzip = prepared.auto_gzip;
+
+        match self.http_version {
+            XhttpHttpVersion::Http1 => {
+                // Fresh TCP connection per chunk naturally avoids 16-20 KiB per-connection freezes.
+                let stream = dial_one(&dial.stream()?).await?;
+                let head = h1_request(&prepared.request, &self.endpoint);
+                let pending = start_fixed_request(stream, &head, &[]).await?;
+                let response = pending.open().await?;
+                let is_eof = response.is_xhttp_eof();
+                let mut reader = h1_response_reader(response, auto_gzip);
+                let mut out = Vec::new();
+                reader
+                    .as_mut()
+                    .take(max_body as u64 + 1)
+                    .read_to_end(&mut out)
+                    .await
+                    .map_err(XhttpTransportError::Io)?;
+                if out.len() > max_body {
+                    return Err(XhttpTransportError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "packet-down chunk exceeds limit",
+                    )));
+                }
+                Ok((out, is_eof))
+            }
+            XhttpHttpVersion::Http2 => {
+                let checkout = client.h2_client(dial.stream()?).await?;
+                let request = h2_request(&prepared.request, &self.endpoint, None)?;
+                let pending = checkout.client.start_fixed(request, Bytes::new()).await?;
+                let response = pending.open().await?;
+                let is_eof = response
+                    .headers()
+                    .get("x-xhttp-eof")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("1");
+                let mut reader = h2_response_reader(response, auto_gzip);
+                let mut out = Vec::new();
+                reader
+                    .as_mut()
+                    .take(max_body as u64 + 1)
+                    .read_to_end(&mut out)
+                    .await
+                    .map_err(XhttpTransportError::Io)?;
+                if out.len() > max_body {
+                    return Err(XhttpTransportError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "packet-down chunk exceeds limit",
+                    )));
+                }
+                Ok((out, is_eof))
+            }
+            XhttpHttpVersion::Http3 => {
+                let checkout = client.h3_client(dial.http3()?).await?;
+                let request = h3_request(&prepared.request, &self.endpoint, None)?;
+                let pending = checkout.client.start_fixed(request, Bytes::new()).await?;
+                let response = pending.open().await?;
+                let is_eof = response
+                    .headers()
+                    .get("x-xhttp-eof")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("1");
+                let mut reader = h3_response_reader(response, auto_gzip);
+                let mut out = Vec::new();
+                reader
+                    .as_mut()
+                    .take(max_body as u64 + 1)
+                    .read_to_end(&mut out)
+                    .await
+                    .map_err(XhttpTransportError::Io)?;
+                if out.len() > max_body {
+                    return Err(XhttpTransportError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "packet-down chunk exceeds limit",
+                    )));
+                }
+                Ok((out, is_eof))
+            }
+        }
     }
 
     async fn open_download(
@@ -1682,6 +1915,21 @@ fn h3_response_reader(response: H3ResponseBody, auto_gzip: bool) -> BoxedRead {
         gzip_response_reader(response)
     } else {
         Box::new(response)
+    }
+}
+
+fn is_fatal_packet_down_error(err: &XhttpTransportError) -> bool {
+    match err {
+        XhttpTransportError::Http1(super::h1::H1Error::UnexpectedStatus { status }) => {
+            (400..500).contains(status)
+        }
+        XhttpTransportError::Http2(super::h2::H2Error::UnexpectedStatus { status }) => {
+            status.is_client_error()
+        }
+        XhttpTransportError::Http3(super::h3::H3Error::UnexpectedStatus { status }) => {
+            status.is_client_error()
+        }
+        _ => false,
     }
 }
 

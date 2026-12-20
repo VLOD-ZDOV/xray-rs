@@ -140,7 +140,7 @@ impl xray_transport::SocketProtector for OutboundProtector {
             }
         }
         if let Some(sockopt) = &self.sockopt {
-            crate::sockopt::apply_dial(socket, sockopt);
+            crate::sockopt::apply_dial(socket, sockopt)?;
         }
         if let Some(inner) = &self.inner {
             inner.apply_tcp_socket(socket)?;
@@ -150,7 +150,7 @@ impl xray_transport::SocketProtector for OutboundProtector {
 
     fn apply_std_udp_socket(&self, socket: &std::net::UdpSocket) -> io::Result<()> {
         if let Some(sockopt) = &self.sockopt {
-            crate::sockopt::apply_dial_udp(socket, sockopt);
+            crate::sockopt::apply_dial_udp(socket, sockopt)?;
         }
         if let Some(inner) = &self.inner {
             inner.apply_std_udp_socket(socket)?;
@@ -160,7 +160,7 @@ impl xray_transport::SocketProtector for OutboundProtector {
 
     fn apply_udp_socket(&self, socket: &tokio::net::UdpSocket) -> io::Result<()> {
         if let Some(sockopt) = &self.sockopt {
-            crate::sockopt::apply_dial_udp(socket, sockopt);
+            crate::sockopt::apply_dial_udp(socket, sockopt)?;
         }
         if let Some(inner) = &self.inner {
             inner.apply_udp_socket(socket)?;

@@ -398,6 +398,64 @@ fn parse_awg_header(src: &Value, key: &str) -> Result<Option<xray_wireguard::Hea
     }
 }
 
+fn parse_awg_trailer(src: &Value, key: &str) -> Result<Option<(u16, u16)>, String> {
+    let Some(v) = src.get(key) else {
+        return Ok(None);
+    };
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => {
+            let num = n
+                .as_u64()
+                .ok_or_else(|| format!("invalid {key}: expected unsigned integer"))?;
+            let val = u16::try_from(num).map_err(|_| format!("{key} out of range"))?;
+            Ok(Some((val, val)))
+        }
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            if let Some((a, b)) = t.split_once('-') {
+                let min = a
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid {key} range start in {s:?}"))?;
+                let max = b
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid {key} range end in {s:?}"))?;
+                Ok(Some((min, max)))
+            } else {
+                let val = t
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid {key} value {s:?}"))?;
+                Ok(Some((val, val)))
+            }
+        }
+        Value::Object(map) => {
+            let min = match map.get("min") {
+                Some(Value::Number(n)) => n
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .ok_or_else(|| format!("invalid {key}.min"))?,
+                Some(_) => return Err(format!("invalid {key}.min type")),
+                None => 0,
+            };
+            let max = match map.get("max") {
+                Some(Value::Number(n)) => n
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .ok_or_else(|| format!("invalid {key}.max"))?,
+                Some(_) => return Err(format!("invalid {key}.max type")),
+                None => min,
+            };
+            Ok(Some((min, max)))
+        }
+        _ => Err(format!("invalid {key} type")),
+    }
+}
+
 fn parse_amnezia(settings: &Value) -> Result<Option<xray_wireguard::AmneziaConfig>, String> {
     let src = settings
         .get("amnezia")
@@ -421,6 +479,33 @@ fn parse_amnezia(settings: &Value) -> Result<Option<xray_wireguard::AmneziaConfi
     read_u16!(s2, "s2");
     read_u16!(s3, "s3");
     read_u16!(s4, "s4");
+
+    if let Some((min, max)) =
+        parse_awg_trailer(src, "t1")?.or(parse_awg_trailer(src, "handshakeTrailer")?)
+    {
+        cfg.t1_min = min;
+        cfg.t1_max = max;
+        seen = true;
+    }
+    if let Some(v) = parse_awg_u16(src, "trailerMin")? {
+        cfg.t1_min = v;
+        seen = true;
+    }
+    if let Some(v) = parse_awg_u16(src, "trailerMax")? {
+        cfg.t1_max = v;
+        seen = true;
+    }
+    for (key, min_dst, max_dst) in [
+        ("t2", &mut cfg.t2_min, &mut cfg.t2_max),
+        ("t3", &mut cfg.t3_min, &mut cfg.t3_max),
+        ("t4", &mut cfg.t4_min, &mut cfg.t4_max),
+    ] {
+        if let Some((min, max)) = parse_awg_trailer(src, key)? {
+            *min_dst = min;
+            *max_dst = max;
+            seen = true;
+        }
+    }
 
     macro_rules! read_hdr {
         ($field:ident, $key:expr) => {
@@ -534,5 +619,41 @@ mod tests {
         let junk_cfg = parsed_junk.amnezia.expect("junk enabled");
         assert!(junk_cfg.is_active());
         assert!(!junk_cfg.modifies_wire_headers());
+    }
+
+    #[test]
+    fn parses_awg31_trailer_forms() {
+        let base = |extra: Value| {
+            let mut obj = json!({
+                "secretKey": "cKE7LmCF61IhqqABGhvJ44jWXp8fKymcMAEVAzbDF2k=",
+                "address": ["10.8.0.2/32"],
+                "peers": [{"publicKey": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=", "endpoint": "198.51.100.2:51820"}]
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                obj[k] = v.clone();
+            }
+            obj
+        };
+        let exact = WgOutbound::parse("warp-t1", &base(json!({"t1": 32})))
+            .unwrap()
+            .amnezia
+            .unwrap();
+        assert_eq!((exact.t1_min, exact.t1_max), (32, 32));
+        assert!(!exact.modifies_wire_headers());
+
+        let ranged = WgOutbound::parse("warp-t1r", &base(json!({"t1": "16-64"})))
+            .unwrap()
+            .amnezia
+            .unwrap();
+        assert_eq!((ranged.t1_min, ranged.t1_max), (16, 64));
+
+        let shorthand =
+            WgOutbound::parse("warp-mm", &base(json!({"trailerMin": 8, "trailerMax": 48})))
+                .unwrap()
+                .amnezia
+                .unwrap();
+        assert_eq!((shorthand.t1_min, shorthand.t1_max), (8, 48));
+
+        assert!(WgOutbound::parse("bad", &base(json!({"t1": "64-16"}))).is_err());
     }
 }

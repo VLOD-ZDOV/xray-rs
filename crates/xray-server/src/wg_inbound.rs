@@ -12,7 +12,7 @@ use std::sync::Arc;
 use xray_config::Network;
 use xray_proxy::wireguard::{AllowedIp, KeyMaterial};
 use xray_wireguard::{
-    IncomingTcpStream, IncomingUdpSession, Server, ServerConfig, ServerPeerConfig,
+    IncomingIcmpEcho, IncomingTcpStream, IncomingUdpSession, Server, ServerConfig, ServerPeerConfig,
 };
 
 pub fn parse(tag: &str, item: &Value) -> Result<ServerConfig, String> {
@@ -216,12 +216,139 @@ pub async fn start(
                         Box::pin(handle_udp(udp, ctx, router, users)).await;
                     });
                 }
+                Some(icmp) = server_run.accept_icmp() => {
+                    let ctx = ctx.clone();
+                    let router = router.clone();
+                    let users = users.clone();
+                    tokio::spawn(async move {
+                        handle_icmp(icmp, ctx, router, users).await;
+                    });
+                }
                 else => break,
             }
         }
     });
 
     Ok(task.abort_handle())
+}
+
+async fn handle_icmp(
+    icmp: IncomingIcmpEcho,
+    ctx: Arc<crate::vless::Context>,
+    router: Arc<Router>,
+    users: Arc<Vec<PeerUser>>,
+) {
+    let (user, _level) = user_for_source(&users, icmp.src);
+    let query = Query {
+        inbound: &ctx.tag,
+        inbound_protocol: Some("wireguard"),
+        inbound_port: ctx.port,
+        user,
+        source: SocketAddr::new(icmp.src, 0),
+        network: Network::Udp,
+        domain: None,
+        ip: Some(icmp.dst),
+        port: 0,
+        protocol: None,
+        attributes: None,
+        local_ip: None,
+        vless_route: None,
+        process_info: None,
+    };
+    let decision = router.route(&query).await;
+    if !matches!(decision.action, crate::routing::Action::Direct(_)) {
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static PERM_WARNED: AtomicBool = AtomicBool::new(false);
+
+        let dst = icmp.dst;
+        let ident = icmp.ident;
+        let seq = icmp.seq;
+        let payload = icmp.payload.clone();
+        let reply = tokio::task::spawn_blocking(move || probe_icmp_echo(dst, ident, seq, &payload))
+            .await
+            .ok();
+        match reply {
+            Some(Ok(Some(reply_payload))) => {
+                icmp.reply(reply_payload).await;
+            }
+            Some(Err(e))
+                if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+                    && !PERM_WARNED.swap(true, Ordering::Relaxed) =>
+            {
+                crate::log::warn!(
+                    "wireguard icmp echo disabled by OS permissions ({e}); check net.ipv4.ping_group_range"
+                );
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = icmp;
+    }
+}
+
+#[cfg(unix)]
+fn probe_icmp_echo(
+    dst: IpAddr,
+    ident: u16,
+    seq: u16,
+    payload: &[u8],
+) -> std::io::Result<Option<Vec<u8>>> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let (domain, proto, req_type, reply_type) = match dst {
+        IpAddr::V4(_) => (Domain::IPV4, Protocol::ICMPV4, 8u8, 0u8),
+        IpAddr::V6(_) => (Domain::IPV6, Protocol::ICMPV6, 128u8, 129u8),
+    };
+    let mut sock = Socket::new(domain, Type::DGRAM, Some(proto))?;
+    sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+    sock.set_write_timeout(Some(Duration::from_secs(3)))?;
+    sock.connect(&SocketAddr::new(dst, 0).into())?;
+
+    let mut pkt = vec![0u8; 8 + payload.len()];
+    pkt[0] = req_type;
+    pkt[4..6].copy_from_slice(&ident.to_be_bytes());
+    pkt[6..8].copy_from_slice(&seq.to_be_bytes());
+    pkt[8..].copy_from_slice(payload);
+    if dst.is_ipv4() {
+        let mut sum = 0u32;
+        let mut chunks = pkt.chunks_exact(2);
+        for c in &mut chunks {
+            sum = sum.wrapping_add(u32::from(u16::from_be_bytes([c[0], c[1]])));
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            sum = sum.wrapping_add(u32::from(last) << 8);
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let csum = !(sum as u16);
+        pkt[2..4].copy_from_slice(&csum.to_be_bytes());
+    }
+    let _ = sock.write(&pkt)?;
+
+    let mut out = vec![0u8; 1500];
+    let n = sock.read(&mut out)?;
+    if n < 8 {
+        return Ok(None);
+    }
+    out.truncate(n);
+    if out[0] != reply_type || out[1] != 0 {
+        return Ok(None);
+    }
+    let rx_seq = u16::from_be_bytes([out[6], out[7]]);
+    if rx_seq != seq {
+        return Ok(None);
+    }
+    Ok(Some(out[8..].to_vec()))
 }
 
 async fn handle_tcp(
@@ -249,7 +376,7 @@ async fn handle_tcp(
     };
     let decision = router.route(&query).await;
     // Xray's dispatcher logs a routed session as accepted, blackhole or not.
-    log::access(
+    let access_close = log::access_tracked(
         tcp.src,
         "tcp",
         true,
@@ -267,7 +394,9 @@ async fn handle_tcp(
             return;
         }
     };
-    let traffic = stats::get().traffic(&ctx.tag, user, level, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, user, level, &decision.tag)
+        .with_access_close(access_close);
     let policy = crate::policy::for_level(level);
     let (mut client_r, mut client_w) = tokio::io::split(tcp.stream);
     let (mut target_r, mut target_w) = tokio::io::split(target_stream);
@@ -318,7 +447,7 @@ async fn handle_udp(
     };
     let decision = router.route(&query).await;
     // Xray's dispatcher logs a routed session as accepted, blackhole or not.
-    log::access(
+    let access_close = log::access_tracked(
         udp.src,
         "udp",
         true,
@@ -335,7 +464,9 @@ async fn handle_udp(
             return;
         }
     };
-    let traffic = stats::get().traffic(&ctx.tag, user, level, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, user, level, &decision.tag)
+        .with_access_close(access_close);
     let activity = Activity::new();
     let host = Host::Ip(udp.dst.ip());
     let port = udp.dst.port();
@@ -442,5 +573,16 @@ mod tests {
         let ka = json!({"peers": [{"publicKey": KEY, "keepAlive": 65537}]});
         assert!(parse("t", &item(ka)).is_err());
         assert!(parse("t", &item(json!({"reserved": [1, 2, 300]}))).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn loopback_icmp_echo_probe_works_when_permitted() {
+        let payload = b"xray-icmp";
+        match probe_icmp_echo("127.0.0.1".parse().unwrap(), 0x1234, 1, payload) {
+            Ok(reply) => assert_eq!(reply.as_deref(), Some(&payload[..])),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {}
+            Err(e) => panic!("unexpected loopback icmp probe error: {e}"),
+        }
     }
 }

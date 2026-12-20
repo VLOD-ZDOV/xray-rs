@@ -171,6 +171,9 @@ pub struct OutboundStatus {
 pub struct Observatory {
     pub config: Option<ObservatoryConfig>,
     pub burst_config: Option<BurstObservatoryConfig>,
+    obs_selectors: RwLock<Vec<String>>,
+    burst_selectors: RwLock<Vec<String>>,
+    router: std::sync::OnceLock<Arc<Router>>,
     status: RwLock<HashMap<String, OutboundStatus>>,
     burst_results: RwLock<HashMap<String, HealthPingRTTS>>,
 }
@@ -301,9 +304,20 @@ impl Observatory {
             None
         };
 
+        let obs_selectors = config
+            .as_ref()
+            .map(|c| c.subject_selector.clone())
+            .unwrap_or_default();
+        let burst_selectors = burst_config
+            .as_ref()
+            .map(|c| c.subject_selector.clone())
+            .unwrap_or_default();
         Ok(Some(Arc::new(Self {
             config,
             burst_config,
+            obs_selectors: RwLock::new(obs_selectors),
+            burst_selectors: RwLock::new(burst_selectors),
+            router: std::sync::OnceLock::new(),
             status: RwLock::new(HashMap::new()),
             burst_results: RwLock::new(HashMap::new()),
         })))
@@ -411,6 +425,7 @@ impl Observatory {
     }
 
     pub fn start(self: Arc<Self>, router: Arc<Router>) {
+        let _ = self.router.set(router.clone());
         if let Some(config) = self.config.clone() {
             let obs = self.clone();
             let r = router.clone();
@@ -427,10 +442,149 @@ impl Observatory {
         }
     }
 
-    async fn run_observatory_loop(&self, config: ObservatoryConfig, router: Arc<Router>) {
-        if config.subject_selector.is_empty() {
-            return;
+    pub fn set_router(&self, router: Arc<Router>) {
+        let _ = self.router.set(router);
+    }
+
+    pub fn obs_selectors(&self) -> Vec<String> {
+        self.obs_selectors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn burst_selectors(&self) -> Vec<String> {
+        self.burst_selectors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Updates `subjectSelector` prefixes at runtime without restarting the server.
+    pub fn update_subject_selector(&self, selectors: Vec<String>) {
+        if self.config.is_some() {
+            *self
+                .obs_selectors
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = selectors.clone();
         }
+        if self.burst_config.is_some() {
+            *self
+                .burst_selectors
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = selectors.clone();
+        }
+        if !selectors.is_empty() {
+            let mut map = self
+                .status
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|tag, _| selectors.iter().any(|p| tag.starts_with(p)));
+        }
+    }
+
+    pub async fn probe_matching_selectors(&self) -> Vec<OutboundStatus> {
+        let Some(router) = self.router.get().cloned() else {
+            return Vec::new();
+        };
+        let obs_sel = self.obs_selectors();
+        let burst_sel = self.burst_selectors();
+        let tags: Vec<String> = {
+            let map = router
+                .outbounds
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.keys()
+                .filter(|tag| {
+                    obs_sel.iter().any(|p| tag.starts_with(p))
+                        || burst_sel.iter().any(|p| tag.starts_with(p))
+                })
+                .cloned()
+                .collect()
+        };
+        self.probe_outbounds(&tags).await
+    }
+
+    /// Probes the requested outbounds immediately (restricted to active `subjectSelector`
+    /// prefixes when configured) and updates their observation status.
+    pub async fn probe_outbounds(&self, tags: &[String]) -> Vec<OutboundStatus> {
+        if tags.is_empty() {
+            return Vec::new();
+        }
+        let Some(router) = self.router.get().cloned() else {
+            return Vec::new();
+        };
+        let obs_sel = self.obs_selectors();
+        let burst_sel = self.burst_selectors();
+        let targets: Vec<(String, bool)> = {
+            let map = router
+                .outbounds
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tags.iter()
+                .filter(|tag| map.contains_key(tag.as_str()))
+                .filter_map(|tag| {
+                    let in_burst = burst_sel.iter().any(|p| tag.starts_with(p));
+                    let in_obs = obs_sel.iter().any(|p| tag.starts_with(p));
+                    if in_burst {
+                        Some((tag.clone(), true))
+                    } else if in_obs {
+                        Some((tag.clone(), false))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return Vec::new();
+        }
+
+        const CHUNK_SIZE: usize = 16;
+        let mut updated = Vec::with_capacity(targets.len());
+        for chunk in targets.chunks(CHUNK_SIZE) {
+            let tasks = chunk.iter().map(|(tag, is_burst)| {
+                let r = router.clone();
+                let tag = tag.clone();
+                let is_burst = *is_burst;
+                let (url, method, timeout) = if is_burst {
+                    let b = self.burst_config.as_ref();
+                    (
+                        b.map(|c| c.destination.clone())
+                            .unwrap_or_else(|| DEFAULT_BURST_DESTINATION.to_owned()),
+                        b.map(|c| c.http_method.clone())
+                            .unwrap_or_else(|| "HEAD".to_owned()),
+                        b.map(|c| c.timeout).unwrap_or(DEFAULT_PROBE_TIMEOUT),
+                    )
+                } else {
+                    let c = self.config.as_ref();
+                    (
+                        c.map(|cfg| cfg.probe_url.clone())
+                            .unwrap_or_else(|| DEFAULT_OBSERVATORY_PROBE_URL.to_owned()),
+                        "GET".to_owned(),
+                        DEFAULT_PROBE_TIMEOUT,
+                    )
+                };
+                async move {
+                    let res = probe_outbound(&r, &tag, &url, &method, timeout).await;
+                    (tag, is_burst, res)
+                }
+            });
+            for (tag, is_burst, res) in futures_util::future::join_all(tasks).await {
+                if is_burst {
+                    self.update_status_for_burst(&tag, res);
+                } else {
+                    self.update_status_for_probe(&tag, res);
+                }
+                if let Some(st) = self.get_status_for(&tag) {
+                    updated.push(st);
+                }
+            }
+        }
+        updated
+    }
+
+    async fn run_observatory_loop(&self, config: ObservatoryConfig, router: Arc<Router>) {
         let probe_interval = if config.probe_interval.is_zero() {
             DEFAULT_PROBE_INTERVAL
         } else {
@@ -438,13 +592,18 @@ impl Observatory {
         };
 
         loop {
+            let selectors = self.obs_selectors();
+            if selectors.is_empty() {
+                tokio::time::sleep(probe_interval).await;
+                continue;
+            }
             let outbounds: Vec<String> = {
                 let map = router
                     .outbounds
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.keys()
-                    .filter(|tag| config.subject_selector.iter().any(|p| tag.starts_with(p)))
+                    .filter(|tag| selectors.iter().any(|p| tag.starts_with(p)))
                     .cloned()
                     .collect()
             };
@@ -459,7 +618,7 @@ impl Observatory {
                 // The burst loop owns the tags matching its own selector.
                 map.retain(|tag, _| {
                     outbound_set.contains(tag.as_str())
-                        || !config.subject_selector.iter().any(|p| tag.starts_with(p))
+                        || !selectors.iter().any(|p| tag.starts_with(p))
                 });
             }
 
@@ -504,9 +663,6 @@ impl Observatory {
     }
 
     async fn run_burst_loop(&self, burst: BurstObservatoryConfig, router: Arc<Router>) {
-        if burst.subject_selector.is_empty() {
-            return;
-        }
         let interval = if burst.interval < MIN_BURST_INTERVAL {
             MIN_BURST_INTERVAL
         } else {
@@ -514,13 +670,14 @@ impl Observatory {
         };
 
         // Initial immediate check
+        let init_selectors = self.burst_selectors();
         let outbounds: Vec<String> = {
             let map = router
                 .outbounds
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.keys()
-                .filter(|tag| burst.subject_selector.iter().any(|p| tag.starts_with(p)))
+                .filter(|tag| init_selectors.iter().any(|p| tag.starts_with(p)))
                 .cloned()
                 .collect()
         };
@@ -543,13 +700,17 @@ impl Observatory {
 
         loop {
             ticker.tick().await;
+            let selectors = self.burst_selectors();
+            if selectors.is_empty() {
+                continue;
+            }
             let outbounds: Vec<String> = {
                 let map = router
                     .outbounds
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.keys()
-                    .filter(|tag| burst.subject_selector.iter().any(|p| tag.starts_with(p)))
+                    .filter(|tag| selectors.iter().any(|p| tag.starts_with(p)))
                     .cloned()
                     .collect()
             };
@@ -571,7 +732,7 @@ impl Observatory {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.retain(|tag, _| {
                     outbound_set.contains(tag.as_str())
-                        || !burst.subject_selector.iter().any(|p| tag.starts_with(p))
+                        || !selectors.iter().any(|p| tag.starts_with(p))
                 });
             }
 

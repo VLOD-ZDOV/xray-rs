@@ -3417,6 +3417,7 @@ const fn xhttp_mode_name(mode: XhttpMode) -> &'static str {
     match mode {
         XhttpMode::Auto => "auto",
         XhttpMode::PacketUp => "packet-up",
+        XhttpMode::PacketDown => "packet-down",
         XhttpMode::StreamUp => "stream-up",
         XhttpMode::StreamOne => "stream-one",
     }
@@ -3440,7 +3441,7 @@ async fn run_local_xray_xhttp_interop_scenario(
     // control windows. The directions run concurrently so stream-up/one are
     // tested as duplex transports rather than as request-then-response RPCs.
     let payload_len = match mode {
-        XhttpMode::PacketUp => 64 * 1024,
+        XhttpMode::PacketUp | XhttpMode::PacketDown => 64 * 1024,
         XhttpMode::Auto | XhttpMode::StreamUp | XhttpMode::StreamOne => 256 * 1024,
     };
     let payload = bulk_interop_payload(payload_len);

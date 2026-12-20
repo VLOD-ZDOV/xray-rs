@@ -6,8 +6,8 @@ use std::fmt::Display;
 use std::fs::OpenOptions;
 use std::io::{LineWriter, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEBUG: u8 = 0;
@@ -21,6 +21,7 @@ static LEVEL: AtomicU8 = AtomicU8::new(WARNING);
 static MASK4: AtomicU8 = AtomicU8::new(32);
 static MASK6: AtomicI32 = AtomicI32::new(128);
 static DNS_LOG: AtomicBool = AtomicBool::new(false);
+static ACCESS_BYTES: AtomicBool = AtomicBool::new(false);
 static ERROR_SINK: RwLock<Option<Option<Sink>>> = RwLock::new(None);
 static ACCESS_SINK: RwLock<Option<Option<Sink>>> = RwLock::new(None);
 static SETTINGS: RwLock<Option<Settings>> = RwLock::new(None);
@@ -34,6 +35,7 @@ pub struct Settings {
     pub error: String,
     pub mask_address: String,
     pub dns_log: bool,
+    pub access_bytes: bool,
 }
 
 pub fn init(settings: &Settings) -> Result<(), String> {
@@ -53,6 +55,7 @@ pub fn init(settings: &Settings) -> Result<(), String> {
     MASK4.store(mask.0, Ordering::Relaxed);
     MASK6.store(mask.1, Ordering::Relaxed);
     DNS_LOG.store(settings.dns_log, Ordering::Relaxed);
+    ACCESS_BYTES.store(settings.access_bytes, Ordering::Relaxed);
     let (err, acc) = open_sinks(settings)?;
     *ERROR_SINK.write().unwrap_or_else(|e| e.into_inner()) = Some(err);
     *ACCESS_SINK.write().unwrap_or_else(|e| e.into_inner()) = Some(acc);
@@ -193,9 +196,61 @@ fn write_error(level: u8, label: &str, message: impl Display) {
     }
 }
 
+pub fn access_bytes_enabled() -> bool {
+    ACCESS_BYTES.load(Ordering::Relaxed)
+}
+
+#[derive(Debug)]
+pub struct AccessCloseGuard {
+    from: String,
+    to: String,
+    detour: String,
+    email: String,
+    req_bytes: AtomicU64,
+    resp_bytes: AtomicU64,
+}
+
+impl AccessCloseGuard {
+    pub fn add_up(&self, bytes: usize) {
+        self.req_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn add_down(&self, bytes: usize) {
+        self.resp_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+impl Drop for AccessCloseGuard {
+    fn drop(&mut self) {
+        let guard = ACCESS_SINK.read().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(sink)) = &*guard else {
+            return;
+        };
+        let req = self.req_bytes.load(Ordering::Relaxed);
+        let resp = self.resp_bytes.load(Ordering::Relaxed);
+        if self.email.is_empty() {
+            write_line(
+                sink,
+                format_args!(
+                    "from {} closed {}{} request_bytes: {req} response_bytes: {resp}",
+                    self.from, self.to, self.detour
+                ),
+            );
+        } else {
+            write_line(
+                sink,
+                format_args!(
+                    "from {} closed {}{} email: {} request_bytes: {req} response_bytes: {resp}",
+                    self.from, self.to, self.detour, self.email
+                ),
+            );
+        }
+    }
+}
+
 /// One access log line in Xray's format:
 /// `from tcp:1.2.3.4:5 accepted tcp:example.com:443 [in -> out] email: user`.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn access(
     from: SocketAddr,
     network: &str,
@@ -206,9 +261,27 @@ pub fn access(
     separator: &str,
     email: &str,
 ) {
+    let _ = access_tracked(
+        from, network, accepted, to, inbound, outbound, separator, email,
+    );
+}
+
+/// Same as [`access`], and when `log.accessBytes` is enabled returns a guard
+/// that logs `closed ... request_bytes: N response_bytes: M` on drop.
+#[allow(clippy::too_many_arguments)]
+pub fn access_tracked(
+    from: SocketAddr,
+    network: &str,
+    accepted: bool,
+    to: impl Display,
+    inbound: &str,
+    outbound: &str,
+    separator: &str,
+    email: &str,
+) -> Option<Arc<AccessCloseGuard>> {
     let guard = ACCESS_SINK.read().unwrap_or_else(|e| e.into_inner());
     let Some(Some(sink)) = &*guard else {
-        return;
+        return None;
     };
     let status = if accepted { "accepted" } else { "rejected" };
     let from = display_addr(from);
@@ -219,6 +292,7 @@ pub fn access(
     } else {
         format!("{network}:{from}")
     };
+    let to = to.to_string();
     // Xray writes the detour only when the outbound has a tag, and drops the
     // inbound part when the inbound tag is empty.
     let detour = if outbound.is_empty() {
@@ -235,6 +309,18 @@ pub fn access(
             sink,
             format_args!("from {from} {status} {to}{detour} email: {email}"),
         );
+    }
+    if accepted && access_bytes_enabled() {
+        Some(Arc::new(AccessCloseGuard {
+            from,
+            to,
+            detour,
+            email: email.to_owned(),
+            req_bytes: AtomicU64::new(0),
+            resp_bytes: AtomicU64::new(0),
+        }))
+    } else {
+        None
     }
 }
 
@@ -691,5 +777,71 @@ mod tests {
         assert_eq!(zone.offset_at(500), 0);
         assert_eq!(zone.offset_at(1000), 3600);
         assert!(parse_tzif(b"not a tzif").is_none());
+    }
+
+    #[derive(Clone)]
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+    impl Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn access_bytes_logs_closed_line_only_when_enabled() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let old_sink = ACCESS_SINK
+            .write()
+            .unwrap()
+            .replace(Some(Mutex::new(Box::new(BufWriter(buf.clone())))));
+        let old_bytes = ACCESS_BYTES.swap(false, Ordering::Relaxed);
+        MASK4.store(32, Ordering::Relaxed);
+        MASK6.store(128, Ordering::Relaxed);
+
+        let peer: SocketAddr = "203.0.113.9:5000".parse().unwrap();
+        let g_off = access_tracked(
+            peer,
+            "tcp",
+            true,
+            "tcp:example.com:443",
+            "in",
+            "direct",
+            "->",
+            "alice",
+        );
+        assert!(g_off.is_none());
+
+        ACCESS_BYTES.store(true, Ordering::Relaxed);
+        let g_on = access_tracked(
+            peer,
+            "tcp",
+            true,
+            "tcp:example.com:443",
+            "in",
+            "direct",
+            "->",
+            "alice",
+        )
+        .expect("guard when accessBytes=true");
+        g_on.add_up(100);
+        g_on.add_down(2000);
+        drop(g_on);
+
+        *ACCESS_SINK.write().unwrap() = old_sink;
+        ACCESS_BYTES.store(old_bytes, Ordering::Relaxed);
+
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains("request_bytes: 0"));
+        assert!(
+            text.contains(
+                "from tcp:203.0.113.9:5000 closed tcp:example.com:443 [in -> direct] email: alice request_bytes: 100 response_bytes: 2000"
+            ),
+            "unexpected log output: {text}"
+        );
     }
 }

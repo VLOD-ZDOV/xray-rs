@@ -727,7 +727,9 @@ async fn handle_tcp_streams(
 
             crate::log::debug("[hysteria] connected outbound, relaying");
 
-            let traffic = stats::get().traffic(&ctx.tag, &user.email, user.level, &decision.tag);
+            let traffic = stats::get()
+                .traffic(&ctx.tag, &user.email, user.level, &decision.tag)
+                .with_access_close(decision.access_close.clone());
             let (mut out_r, mut out_w) = tokio::io::split(outbound_stream);
 
             let policy = crate::policy::for_level(user.level);
@@ -890,7 +892,9 @@ async fn handle_udp_datagrams(
 
             let conn = connection.clone();
             let sessions_for_task = sessions.clone();
-            let traffic = stats::get().traffic(&ctx.tag, &user.email, user.level, &decision.tag);
+            let traffic = stats::get()
+                .traffic(&ctx.tag, &user.email, user.level, &decision.tag)
+                .with_access_close(decision.access_close.clone());
             let addr_for_down = address_str.clone();
 
             tokio::spawn(async move {

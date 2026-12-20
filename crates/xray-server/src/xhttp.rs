@@ -18,7 +18,7 @@ use http_body_util::{BodyExt, Empty, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
 use quinn::Runtime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 
 use crate::config::{Inbound, Meta, Placement, XhttpSettings};
 use crate::{log, padding, vless};
@@ -39,11 +39,134 @@ pub struct Handler {
     trusted_x_forwarded_for: Vec<String>,
 }
 
+struct PacketDownState {
+    cache: BTreeMap<u64, Bytes>,
+    next_seq: u64,
+    min_seq: u64,
+    eof_seq: Option<u64>,
+}
+
+enum PacketDownOutcome {
+    Chunk(Bytes),
+    Eof,
+    PollTimeout,
+    Gone,
+}
+
+struct PacketDownQueue {
+    reader: tokio::sync::Mutex<DuplexStream>,
+    state: tokio::sync::Mutex<PacketDownState>,
+    notify: Notify,
+    max_chunk_bytes: usize,
+    max_window: usize,
+}
+
+impl PacketDownQueue {
+    fn new(reader: DuplexStream, max_chunk_bytes: usize, max_window: usize) -> Self {
+        Self {
+            reader: tokio::sync::Mutex::new(reader),
+            state: tokio::sync::Mutex::new(PacketDownState {
+                cache: BTreeMap::new(),
+                next_seq: 0,
+                min_seq: 0,
+                eof_seq: None,
+            }),
+            notify: Notify::new(),
+            max_chunk_bytes: max_chunk_bytes.clamp(1024, 1_048_576),
+            max_window: max_window.clamp(1, 64),
+        }
+    }
+
+    async fn fetch(&self, seq: u64, ack: Option<u64>, poll_timeout: Duration) -> PacketDownOutcome {
+        let deadline = tokio::time::Instant::now() + poll_timeout;
+        loop {
+            let need_read = {
+                let mut st = self.state.lock().await;
+                if let Some(a) = ack {
+                    if a > st.min_seq {
+                        st.cache.retain(|&k, _| k >= a);
+                        st.min_seq = a;
+                        self.notify.notify_waiters();
+                    }
+                }
+                if seq < st.min_seq {
+                    return PacketDownOutcome::Gone;
+                }
+                if let Some(bytes) = st.cache.get(&seq) {
+                    return PacketDownOutcome::Chunk(bytes.clone());
+                }
+                if st.eof_seq == Some(seq) {
+                    return PacketDownOutcome::Eof;
+                }
+                if st.eof_seq.is_some_and(|eof| seq > eof) {
+                    return PacketDownOutcome::Gone;
+                }
+                seq == st.next_seq && st.cache.len() < self.max_window
+            };
+
+            if need_read {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return PacketDownOutcome::PollTimeout;
+                }
+                let mut reader = self.reader.lock().await;
+                // Re-check under state lock in case another request raced ahead while awaiting reader.
+                {
+                    let st = self.state.lock().await;
+                    if seq < st.min_seq {
+                        return PacketDownOutcome::Gone;
+                    }
+                    if let Some(bytes) = st.cache.get(&seq) {
+                        return PacketDownOutcome::Chunk(bytes.clone());
+                    }
+                    if st.eof_seq == Some(seq) {
+                        return PacketDownOutcome::Eof;
+                    }
+                    if seq != st.next_seq {
+                        drop(reader);
+                        continue;
+                    }
+                }
+                let mut buf = vec![0u8; self.max_chunk_bytes];
+                match tokio::time::timeout(remaining, reader.read(&mut buf)).await {
+                    Err(_) => return PacketDownOutcome::PollTimeout,
+                    Ok(Ok(0)) | Ok(Err(_)) => {
+                        let mut st = self.state.lock().await;
+                        st.eof_seq = Some(seq);
+                        self.notify.notify_waiters();
+                        return PacketDownOutcome::Eof;
+                    }
+                    Ok(Ok(n)) => {
+                        buf.truncate(n);
+                        let bytes = Bytes::from(buf);
+                        let mut st = self.state.lock().await;
+                        st.cache.insert(seq, bytes.clone());
+                        st.next_seq = seq + 1;
+                        self.notify.notify_waiters();
+                        return PacketDownOutcome::Chunk(bytes);
+                    }
+                }
+            } else {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return PacketDownOutcome::PollTimeout;
+                }
+                let notified = self.notify.notified();
+                if tokio::time::timeout(remaining, notified).await.is_err() {
+                    return PacketDownOutcome::PollTimeout;
+                }
+            }
+        }
+    }
+}
+
 struct Session {
     created: std::time::Instant,
     uploads: mpsc::Sender<Upload>,
     // Taken by the GET request that carries the downlink.
     uplink: Mutex<Option<DuplexStream>>,
+    packet_down: tokio::sync::Mutex<Option<Arc<PacketDownQueue>>>,
+    down_started: AtomicBool,
     connected: AtomicBool,
     // Set once a stream-up body is attached; Xray's uploadQueue allows one reader.
     has_reader: AtomicBool,
@@ -161,6 +284,58 @@ impl Handler {
         if session_id.is_empty() && !allowed("stream-one") && !allowed("stream-up") {
             return status(StatusCode::BAD_REQUEST);
         }
+        let is_packet_down = req.method() == Method::GET
+            && !session_id.is_empty()
+            && !seq.is_empty()
+            && req
+                .headers()
+                .get("x-xhttp-down")
+                .and_then(|v| v.to_str().ok())
+                == Some("1");
+        if is_packet_down {
+            if !allowed("packet-down") {
+                return status(StatusCode::BAD_REQUEST);
+            }
+            let Ok(down_seq) = seq.parse::<u64>() else {
+                return status(StatusCode::BAD_REQUEST);
+            };
+            let ack = req
+                .headers()
+                .get("x-xhttp-ack")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let Some(session) = self.upsert(&session_id) else {
+                return status(StatusCode::SERVICE_UNAVAILABLE);
+            };
+            let queue = self.ensure_packet_down(&session, peer).await;
+            response = response
+                .header("X-Accel-Buffering", "no")
+                .header(CACHE_CONTROL, "no-store");
+            return match queue.fetch(down_seq, ack, Duration::from_secs(15)).await {
+                PacketDownOutcome::Chunk(bytes) => {
+                    if let Ok(val) = HeaderValue::from_str(&down_seq.to_string()) {
+                        response = response.header("X-Xhttp-Seq", val);
+                    }
+                    finish(
+                        response,
+                        StatusCode::OK,
+                        BoxBody::new(
+                            http_body_util::Full::new(bytes).map_err(|never| match never {}),
+                        ),
+                    )
+                }
+                PacketDownOutcome::Eof => {
+                    self.remove(&session_id, &session);
+                    response = response.header("X-Xhttp-Eof", "1");
+                    finish(response, StatusCode::OK, empty())
+                }
+                PacketDownOutcome::PollTimeout => {
+                    response = response.header("X-Xhttp-Poll", "1");
+                    finish(response, StatusCode::OK, empty())
+                }
+                PacketDownOutcome::Gone => status(StatusCode::GONE),
+            };
+        }
         let is_uplink = req.method() != Method::GET || !seq.is_empty();
 
         if is_uplink && !session_id.is_empty() {
@@ -188,7 +363,7 @@ impl Handler {
                     .header(CACHE_CONTROL, "no-store");
                 return finish(response, StatusCode::OK, body);
             }
-            if !allowed("packet-up") {
+            if !allowed("packet-up") && !allowed("packet-down") {
                 return status(StatusCode::BAD_REQUEST);
             }
             if session.has_reader.load(Ordering::Acquire) {
@@ -367,6 +542,81 @@ impl Handler {
             let _ = stream.finish().await;
             return;
         }
+        let is_packet_down = req.method() == Method::GET
+            && !session_id.is_empty()
+            && !seq.is_empty()
+            && req
+                .headers()
+                .get("x-xhttp-down")
+                .and_then(|v| v.to_str().ok())
+                == Some("1");
+        if is_packet_down {
+            if !allowed("packet-down") {
+                let _ = stream
+                    .send_response(h3_status(StatusCode::BAD_REQUEST))
+                    .await;
+                let _ = stream.finish().await;
+                return;
+            }
+            let Ok(down_seq) = seq.parse::<u64>() else {
+                let _ = stream
+                    .send_response(h3_status(StatusCode::BAD_REQUEST))
+                    .await;
+                let _ = stream.finish().await;
+                return;
+            };
+            let ack = req
+                .headers()
+                .get("x-xhttp-ack")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let Some(session) = self.upsert(&session_id) else {
+                let _ = stream
+                    .send_response(h3_status(StatusCode::SERVICE_UNAVAILABLE))
+                    .await;
+                let _ = stream.finish().await;
+                return;
+            };
+            let queue = self.ensure_packet_down(&session, peer).await;
+            response = response
+                .header("X-Accel-Buffering", "no")
+                .header(CACHE_CONTROL, "no-store");
+            match queue.fetch(down_seq, ack, Duration::from_secs(15)).await {
+                PacketDownOutcome::Chunk(bytes) => {
+                    if let Ok(val) = HeaderValue::from_str(&down_seq.to_string()) {
+                        response = response.header("X-Xhttp-Seq", val);
+                    }
+                    if stream
+                        .send_response(h3_response(response, StatusCode::OK))
+                        .await
+                        .is_ok()
+                    {
+                        let _ = stream.send_data(bytes).await;
+                        let _ = stream.finish().await;
+                    }
+                }
+                PacketDownOutcome::Eof => {
+                    self.remove(&session_id, &session);
+                    response = response.header("X-Xhttp-Eof", "1");
+                    let _ = stream
+                        .send_response(h3_response(response, StatusCode::OK))
+                        .await;
+                    let _ = stream.finish().await;
+                }
+                PacketDownOutcome::PollTimeout => {
+                    response = response.header("X-Xhttp-Poll", "1");
+                    let _ = stream
+                        .send_response(h3_response(response, StatusCode::OK))
+                        .await;
+                    let _ = stream.finish().await;
+                }
+                PacketDownOutcome::Gone => {
+                    let _ = stream.send_response(h3_status(StatusCode::GONE)).await;
+                    let _ = stream.finish().await;
+                }
+            }
+            return;
+        }
         let is_uplink = req.method() != Method::GET || !seq.is_empty();
 
         if is_uplink && !session_id.is_empty() {
@@ -441,7 +691,7 @@ impl Handler {
                 return;
             }
 
-            if !allowed("packet-up") {
+            if !allowed("packet-up") && !allowed("packet-down") {
                 let _ = stream
                     .send_response(h3_status(StatusCode::BAD_REQUEST))
                     .await;
@@ -737,6 +987,36 @@ impl Handler {
             .to_owned()
     }
 
+    async fn ensure_packet_down(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        peer: SocketAddr,
+    ) -> Arc<PacketDownQueue> {
+        let mut guard = session.packet_down.lock().await;
+        if let Some(q) = guard.as_ref() {
+            return q.clone();
+        }
+        session.connected.store(true, Ordering::Relaxed);
+        let (downlink, reader) = tokio::io::duplex(PIPE_SIZE);
+        let queue = Arc::new(PacketDownQueue::new(
+            reader,
+            self.settings.max_each_down_bytes,
+            self.settings.down_window,
+        ));
+        if !session.down_started.swap(true, Ordering::AcqRel) {
+            if let Some(uplink) = lock(&session.uplink).take() {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = vless::serve(uplink, downlink, &this.vless, peer).await {
+                        crate::log::info!("from {} rejected: {e}", log::mask(peer));
+                    }
+                });
+            }
+        }
+        *guard = Some(queue.clone());
+        queue
+    }
+
     fn upsert(self: &Arc<Self>, id: &str) -> Option<Arc<Session>> {
         let mut sessions = lock(&self.sessions);
         if let Some(session) = sessions.get(id) {
@@ -764,6 +1044,8 @@ impl Handler {
             created: std::time::Instant::now(),
             uploads: tx,
             uplink: Mutex::new(Some(reader)),
+            packet_down: tokio::sync::Mutex::new(None),
+            down_started: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             has_reader: AtomicBool::new(false),
             closed: watch::channel(false).0,
@@ -1259,5 +1541,260 @@ mod tests {
         ));
         let qp = inbound.quic_params.as_ref().unwrap();
         assert_eq!(qp.init_stream_receive_window, 65536);
+    }
+
+    #[tokio::test]
+    async fn packet_down_queue_chunks_retransmits_evicts_and_eofs() {
+        let (mut writer, reader) = tokio::io::duplex(256 * 1024);
+        let queue = PacketDownQueue::new(reader, 8192, 4);
+
+        let payload: Vec<u8> = (0..(20 * 1024)).map(|i| (i % 251) as u8).collect();
+        writer.write_all(&payload).await.unwrap();
+        writer.shutdown().await.unwrap();
+
+        let PacketDownOutcome::Chunk(c0) = queue.fetch(0, None, Duration::from_secs(2)).await
+        else {
+            panic!("expected chunk 0");
+        };
+        assert_eq!(c0.len(), 8192);
+        assert_eq!(&c0[..], &payload[..8192]);
+
+        let PacketDownOutcome::Chunk(c1) = queue.fetch(1, None, Duration::from_secs(2)).await
+        else {
+            panic!("expected chunk 1");
+        };
+        assert_eq!(c1.len(), 8192);
+        assert_eq!(&c1[..], &payload[8192..16384]);
+
+        // Retransmit chunk 1 without losing bytes.
+        let PacketDownOutcome::Chunk(c1_retry) = queue.fetch(1, None, Duration::from_secs(2)).await
+        else {
+            panic!("expected retransmitted chunk 1");
+        };
+        assert_eq!(c1_retry, c1);
+
+        // Fetch chunk 2 while ACKing 0 and 1.
+        let PacketDownOutcome::Chunk(c2) = queue.fetch(2, Some(2), Duration::from_secs(2)).await
+        else {
+            panic!("expected chunk 2");
+        };
+        assert_eq!(c2.len(), 4096);
+        assert_eq!(&c2[..], &payload[16384..]);
+
+        // Requesting evicted seq 0 returns Gone.
+        assert!(matches!(
+            queue.fetch(0, None, Duration::from_secs(1)).await,
+            PacketDownOutcome::Gone
+        ));
+
+        // Next seq returns clean Eof.
+        assert!(matches!(
+            queue.fetch(3, Some(3), Duration::from_secs(2)).await,
+            PacketDownOutcome::Eof
+        ));
+    }
+
+    #[test]
+    fn parses_packet_down_xhttp_settings() {
+        let raw = serde_json::json!({
+            "inbounds": [{
+                "tag": "xhttp-pd",
+                "port": 443,
+                "protocol": "vless",
+                "settings": {
+                    "clients": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811"}]
+                },
+                "streamSettings": {
+                    "network": "xhttp",
+                    "xhttpSettings": {
+                        "path": "/pd",
+                        "mode": "packet-down",
+                        "scMaxEachDownBytes": 8192,
+                        "scDownWindow": 24,
+                        "uplinkDataPlacement": "header"
+                    }
+                }
+            }]
+        });
+        let parsed = crate::config::parse(&raw.to_string()).unwrap();
+        let crate::config::InboundTransport::Xhttp(settings) = &parsed.inbounds[0].transport else {
+            panic!("expected xhttp transport");
+        };
+        assert_eq!(settings.mode, "packet-down");
+        assert_eq!(settings.max_each_down_bytes, 8192);
+        assert_eq!(settings.down_window, 24);
+    }
+
+    #[tokio::test]
+    async fn packet_down_end_to_end_over_http1_tcp() {
+        use hyper_util::rt::TokioIo;
+        use std::convert::Infallible;
+        use xray_routing::{Target, TargetAddr};
+        use xray_transport::stream::{
+            XhttpConfig, XhttpConfigInput, XhttpEndpoint, XhttpHttpVersion, XhttpModeSelection,
+            XhttpRange, XhttpScheme, XhttpTransport, XhttpXmuxPolicy,
+        };
+        use xray_transport::{ConnectorConfig, TransportDialer};
+
+        let expected: Vec<u8> = (0..(48 * 1024)).map(|i| (i % 251) as u8).collect();
+        let target_payload = expected.clone();
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = target_listener.accept().await.unwrap();
+            let mut trigger = [0u8; 4];
+            let _ = sock.read_exact(&mut trigger).await;
+            let _ = sock.write_all(&target_payload).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let uuid_str = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let raw = serde_json::json!({
+            "inbounds": [{
+                "tag": "xhttp-pd-e2e",
+                "port": 443,
+                "protocol": "vless",
+                "settings": {
+                    "clients": [{"id": uuid_str}]
+                },
+                "streamSettings": {
+                    "network": "xhttp",
+                    "xhttpSettings": {
+                        "path": "/pd",
+                        "mode": "packet-down",
+                        "scMaxEachDownBytes": 8192,
+                        "scDownWindow": 8
+                    }
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let parsed = crate::config::parse(&raw.to_string()).unwrap();
+        let inbound = &parsed.inbounds[0];
+        let crate::config::InboundTransport::Xhttp(settings) = &inbound.transport else {
+            panic!("expected xhttp transport");
+        };
+        let router = Arc::new(
+            crate::routing::Router::build(
+                &serde_json::json!({"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.1"]}]}}]}),
+                &[],
+            )
+            .unwrap(),
+        );
+        let ctx = Arc::new(vless::Context {
+            tag: inbound.tag.clone(),
+            protocol: "vless",
+            port: inbound.port,
+            users: std::sync::RwLock::new(inbound.users.clone()),
+            ss_users: std::sync::RwLock::new(Vec::new()),
+            ss_method: std::sync::RwLock::new(None),
+            ss_password: std::sync::RwLock::new(None),
+            hysteria_users: std::sync::RwLock::new(Vec::new()),
+            socks_auth: std::sync::RwLock::new(Arc::new(
+                xray_proxy::inbound::SocksInboundAuth::NoAuth,
+            )),
+            router,
+            sniffing: inbound.sniffing.clone(),
+            fallbacks: Vec::new(),
+            fallback_index: Default::default(),
+            vmess_filter: Arc::new(std::sync::Mutex::new(
+                xray_proxy::vmess::server::AuthIdFilter::default_vmess(),
+            )),
+            ss2022_salt_pool: Arc::new(std::sync::Mutex::new(
+                xray_proxy::shadowsocks2022::SaltPool::default_ss2022(),
+            )),
+            vless_encryption: None,
+            vmess_keys: Default::default(),
+            user_index: Default::default(),
+            ss_users_version: std::sync::atomic::AtomicU64::new(0),
+        });
+        let handler = Handler::new((**settings).clone(), ctx);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((io, peer)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req| {
+                        let handler = handler.clone();
+                        async move { Ok::<_, Infallible>(handler.handle(req, peer).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(io), svc)
+                        .await;
+                });
+            }
+        });
+
+        let xhttp_cfg = XhttpConfig::normalize(XhttpConfigInput {
+            mode: XhttpModeSelection::PacketDown,
+            path: "/pd".to_owned(),
+            max_each_down_bytes: Some(XhttpRange {
+                from: 8192,
+                to: 8192,
+            }),
+            down_window: Some(8),
+            ..XhttpConfigInput::default()
+        })
+        .unwrap();
+        let endpoint = XhttpEndpoint::new(
+            XhttpScheme::Http,
+            format!("127.0.0.1:{}", server_addr.port()),
+        )
+        .unwrap();
+        let client_transport = XhttpTransport::new(
+            xhttp_cfg,
+            endpoint,
+            XhttpHttpVersion::Http1,
+            XhttpXmuxPolicy::default(),
+        )
+        .unwrap();
+        let dialer = TransportDialer::system().unwrap();
+        let target = Target {
+            network: xray_routing::Network::Tcp,
+            addr: TargetAddr::Ip(server_addr.ip()),
+            port: server_addr.port(),
+        };
+        let leg = xray_transport::stream::XhttpConnectTarget {
+            connector: &ConnectorConfig::Tcp,
+            target: &target,
+            candidates: std::slice::from_ref(&server_addr),
+            happy_eyeballs: None,
+        };
+        let mut stream = client_transport
+            .open_split_stream(
+                &dialer,
+                xray_transport::stream::XhttpConnectTarget {
+                    connector: &ConnectorConfig::Tcp,
+                    target: &target,
+                    candidates: std::slice::from_ref(&server_addr),
+                    happy_eyeballs: None,
+                },
+                &client_transport,
+                &dialer,
+                leg,
+            )
+            .await
+            .unwrap();
+
+        // Build minimal VLESS v0 TCP header targeting the echo server + 4-byte trigger.
+        let mut req = Vec::new();
+        req.push(0); // version
+        req.extend_from_slice(&crate::config::user_id(uuid_str));
+        req.push(0); // addons len
+        req.push(1); // TCP
+        req.extend_from_slice(&target_addr.port().to_be_bytes());
+        req.push(1); // IPv4
+        req.extend_from_slice(&[127, 0, 0, 1]);
+        req.extend_from_slice(b"PING");
+        stream.write_all(&req).await.unwrap();
+        stream.flush().await.unwrap();
+
+        // Read VLESS response header [0, 0] + all 48 KiB payload.
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(&resp[..2], &[0, 0]);
+        assert_eq!(&resp[2..], &expected[..]);
     }
 }

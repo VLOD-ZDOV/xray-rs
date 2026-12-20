@@ -111,6 +111,7 @@ pub enum XhttpModeSelection {
     #[default]
     Auto,
     PacketUp,
+    PacketDown,
     StreamUp,
     StreamOne,
 }
@@ -118,6 +119,7 @@ pub enum XhttpModeSelection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XhttpMode {
     PacketUp,
+    PacketDown,
     StreamUp,
     StreamOne,
 }
@@ -228,6 +230,8 @@ pub struct XhttpConfigInput {
     pub uplink_chunk_size: XhttpRange,
     pub no_grpc_header: bool,
     pub sc_max_each_post_bytes: XhttpRange,
+    pub max_each_down_bytes: Option<XhttpRange>,
+    pub down_window: Option<u32>,
     pub sc_min_posts_interval_ms: XhttpRange,
     pub sc_max_buffered_posts: i64,
     pub sc_stream_up_server_secs: XhttpRange,
@@ -259,6 +263,8 @@ impl Default for XhttpConfigInput {
             uplink_chunk_size: XhttpRange::default(),
             no_grpc_header: false,
             sc_max_each_post_bytes: XhttpRange::default(),
+            max_each_down_bytes: None,
+            down_window: None,
             sc_min_posts_interval_ms: XhttpRange::default(),
             sc_max_buffered_posts: 0,
             sc_stream_up_server_secs: XhttpRange::default(),
@@ -293,6 +299,8 @@ pub struct XhttpConfig {
     pub uplink_data: XhttpUplinkDataConfig,
     pub no_grpc_header: bool,
     pub max_each_post_bytes: NormalizedRange,
+    pub max_each_down_bytes: NormalizedRange,
+    pub down_window: u32,
     pub min_posts_interval_ms: NormalizedRange,
     pub max_buffered_posts: u64,
     pub stream_up_server_secs: NormalizedRange,
@@ -304,6 +312,7 @@ impl XhttpConfig {
             XhttpModeSelection::Auto if input.is_reality => XhttpMode::StreamOne,
             XhttpModeSelection::Auto => XhttpMode::PacketUp,
             XhttpModeSelection::PacketUp => XhttpMode::PacketUp,
+            XhttpModeSelection::PacketDown => XhttpMode::PacketDown,
             XhttpModeSelection::StreamUp => XhttpMode::StreamUp,
             XhttpModeSelection::StreamOne => XhttpMode::StreamOne,
         };
@@ -415,6 +424,20 @@ impl XhttpConfig {
             uplink_data,
             no_grpc_header: input.no_grpc_header,
             max_each_post_bytes,
+            max_each_down_bytes: match input.max_each_down_bytes {
+                Some(r) if r.ordered().to > 0 => {
+                    let ord = r.ordered();
+                    NormalizedRange {
+                        from: ord.from.clamp(1024, 1_048_576) as u32,
+                        to: ord.to.clamp(1024, 1_048_576) as u32,
+                    }
+                }
+                _ => NormalizedRange {
+                    from: 12_288,
+                    to: 12_288,
+                },
+            },
+            down_window: input.down_window.unwrap_or(16).clamp(1, 64),
             min_posts_interval_ms,
             max_buffered_posts,
             stream_up_server_secs,

@@ -316,6 +316,8 @@ pub(super) fn xhttp_config(
         uplink_chunk_size: xhttp_range(settings.uplink_chunk_size),
         no_grpc_header: settings.no_grpc_header,
         sc_max_each_post_bytes: xhttp_range(settings.sc_max_each_post_bytes),
+        max_each_down_bytes: settings.sc_max_each_down_bytes.map(xhttp_range),
+        down_window: settings.sc_down_window,
         sc_min_posts_interval_ms: xhttp_range(settings.sc_min_posts_interval_ms),
         sc_max_buffered_posts: settings.sc_max_buffered_posts,
         sc_stream_up_server_secs: xhttp_range(settings.sc_stream_up_server_secs),
@@ -546,6 +548,7 @@ pub(super) const fn xhttp_mode_selection(mode: xray_config::XhttpMode) -> XhttpM
     match mode {
         xray_config::XhttpMode::Auto => XhttpModeSelection::Auto,
         xray_config::XhttpMode::PacketUp => XhttpModeSelection::PacketUp,
+        xray_config::XhttpMode::PacketDown => XhttpModeSelection::PacketDown,
         xray_config::XhttpMode::StreamUp => XhttpModeSelection::StreamUp,
         xray_config::XhttpMode::StreamOne => XhttpModeSelection::StreamOne,
     }

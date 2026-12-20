@@ -66,10 +66,43 @@ pub struct IncomingUdpSession {
     pub response_tx: mpsc::Sender<(SocketAddr, SocketAddr, Vec<u8>)>,
 }
 
+pub struct IcmpEchoReply {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub ident: u16,
+    pub seq: u16,
+    pub payload: Vec<u8>,
+}
+
+pub struct IncomingIcmpEcho {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub ident: u16,
+    pub seq: u16,
+    pub payload: Vec<u8>,
+    reply_tx: mpsc::Sender<IcmpEchoReply>,
+}
+
+impl IncomingIcmpEcho {
+    pub async fn reply(self, payload: Vec<u8>) {
+        let _ = self
+            .reply_tx
+            .send(IcmpEchoReply {
+                src: self.dst,
+                dst: self.src,
+                ident: self.ident,
+                seq: self.seq,
+                payload,
+            })
+            .await;
+    }
+}
+
 pub struct Server {
     stop: Stop,
     tcp_rx: Arc<Mutex<mpsc::Receiver<IncomingTcpStream>>>,
     udp_rx: Arc<Mutex<mpsc::Receiver<IncomingUdpSession>>>,
+    icmp_rx: Arc<Mutex<mpsc::Receiver<IncomingIcmpEcho>>>,
     forget: Forget,
     wake: Arc<Notify>,
 }
@@ -158,6 +191,8 @@ impl Server {
         let (tcp_tx, tcp_rx) = mpsc::channel(64);
         let (udp_tx, udp_rx) = mpsc::channel(64);
         let (udp_resp_tx, udp_resp_rx) = mpsc::channel(128);
+        let (icmp_tx, icmp_rx) = mpsc::channel(128);
+        let (icmp_resp_tx, icmp_resp_rx) = mpsc::channel(128);
 
         let stack = ServerStack::new(
             &config,
@@ -167,6 +202,9 @@ impl Server {
             udp_tx,
             udp_resp_tx,
             udp_resp_rx,
+            icmp_tx,
+            icmp_resp_tx,
+            icmp_resp_rx,
             stop.clone(),
             wake.clone(),
         );
@@ -190,6 +228,7 @@ impl Server {
             stop,
             tcp_rx: Arc::new(Mutex::new(tcp_rx)),
             udp_rx: Arc::new(Mutex::new(udp_rx)),
+            icmp_rx: Arc::new(Mutex::new(icmp_rx)),
             forget,
             wake,
         })
@@ -203,6 +242,10 @@ impl Server {
         self.udp_rx.lock().await.recv().await
     }
 
+    pub async fn accept_icmp(&self) -> Option<IncomingIcmpEcho> {
+        self.icmp_rx.lock().await.recv().await
+    }
+
     pub fn start_raw(
         addresses: Vec<IpAddr>,
         mtu: u16,
@@ -214,6 +257,8 @@ impl Server {
         let (tcp_tx, tcp_rx) = mpsc::channel(64);
         let (udp_tx, udp_rx) = mpsc::channel(64);
         let (udp_resp_tx, udp_resp_rx) = mpsc::channel(128);
+        let (icmp_tx, icmp_rx) = mpsc::channel(128);
+        let (icmp_resp_tx, icmp_resp_rx) = mpsc::channel(128);
 
         let config = ServerConfig {
             secret_key: KeyMaterial::parse("EGs4lTSJPmgELx6YiJAmPR2meWi6bY+e9rTdCipSj10=").unwrap(),
@@ -232,6 +277,9 @@ impl Server {
             udp_tx,
             udp_resp_tx,
             udp_resp_rx,
+            icmp_tx,
+            icmp_resp_tx,
+            icmp_resp_rx,
             stop.clone(),
             wake.clone(),
         );
@@ -246,6 +294,7 @@ impl Server {
             stop,
             tcp_rx: Arc::new(Mutex::new(tcp_rx)),
             udp_rx: Arc::new(Mutex::new(udp_rx)),
+            icmp_rx: Arc::new(Mutex::new(icmp_rx)),
             forget,
             wake,
         }
@@ -280,6 +329,13 @@ enum PacketType {
     Udp {
         src: SocketAddr,
         dst: SocketAddr,
+        payload: Vec<u8>,
+    },
+    IcmpEcho {
+        src: IpAddr,
+        dst: IpAddr,
+        ident: u16,
+        seq: u16,
         payload: Vec<u8>,
     },
 }
@@ -322,6 +378,24 @@ fn inspect_packet(buf: &[u8]) -> Option<PacketType> {
                 dst: SocketAddr::new(dst_ip, dst_port),
                 payload,
             });
+        } else if proto == 1 && buf.len() >= ihl + 8 {
+            let icmp_type = buf[ihl];
+            let icmp_code = buf[ihl + 1];
+            if icmp_type == 8 && icmp_code == 0 {
+                let ident = u16::from_be_bytes([buf[ihl + 4], buf[ihl + 5]]);
+                let seq = u16::from_be_bytes([buf[ihl + 6], buf[ihl + 7]]);
+                let total_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                let end = total_len.min(buf.len());
+                if end >= ihl + 8 {
+                    return Some(PacketType::IcmpEcho {
+                        src: src_ip,
+                        dst: dst_ip,
+                        ident,
+                        seq,
+                        payload: buf[ihl + 8..end].to_vec(),
+                    });
+                }
+            }
         }
     } else if version == 6 && buf.len() >= 40 {
         let next_hdr = buf[6];
@@ -357,6 +431,24 @@ fn inspect_packet(buf: &[u8]) -> Option<PacketType> {
                 dst: SocketAddr::new(dst_ip, dst_port),
                 payload,
             });
+        } else if next_hdr == 58 && buf.len() >= ihl + 8 {
+            let icmp_type = buf[ihl];
+            let icmp_code = buf[ihl + 1];
+            if icmp_type == 128 && icmp_code == 0 {
+                let ident = u16::from_be_bytes([buf[ihl + 4], buf[ihl + 5]]);
+                let seq = u16::from_be_bytes([buf[ihl + 6], buf[ihl + 7]]);
+                let payload_len = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+                let end = (40 + payload_len).min(buf.len());
+                if end >= ihl + 8 {
+                    return Some(PacketType::IcmpEcho {
+                        src: src_ip,
+                        dst: dst_ip,
+                        ident,
+                        seq,
+                        payload: buf[ihl + 8..end].to_vec(),
+                    });
+                }
+            }
         }
     }
     None
@@ -382,6 +474,10 @@ struct ServerStack {
     udp_tx: mpsc::Sender<IncomingUdpSession>,
     udp_resp_tx: mpsc::Sender<(SocketAddr, SocketAddr, Vec<u8>)>,
     udp_resp_rx: mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>,
+    icmp_tx: mpsc::Sender<IncomingIcmpEcho>,
+    icmp_resp_tx: mpsc::Sender<IcmpEchoReply>,
+    icmp_resp_rx: mpsc::Receiver<IcmpEchoReply>,
+    configured_addrs: Vec<IpAddr>,
     stop: Stop,
     wake: Arc<Notify>,
     start: Clock,
@@ -399,6 +495,9 @@ impl ServerStack {
         udp_tx: mpsc::Sender<IncomingUdpSession>,
         udp_resp_tx: mpsc::Sender<(SocketAddr, SocketAddr, Vec<u8>)>,
         udp_resp_rx: mpsc::Receiver<(SocketAddr, SocketAddr, Vec<u8>)>,
+        icmp_tx: mpsc::Sender<IncomingIcmpEcho>,
+        icmp_resp_tx: mpsc::Sender<IcmpEchoReply>,
+        icmp_resp_rx: mpsc::Receiver<IcmpEchoReply>,
         stop: Stop,
         wake: Arc<Notify>,
     ) -> Self {
@@ -443,6 +542,10 @@ impl ServerStack {
             udp_tx,
             udp_resp_tx,
             udp_resp_rx,
+            icmp_tx,
+            icmp_resp_tx,
+            icmp_resp_rx,
+            configured_addrs: config.addresses.clone(),
             stop,
             wake,
             start: Clock::now(),
@@ -509,6 +612,10 @@ impl ServerStack {
             self.send_udp_packet(from, to, &payload);
             progress = true;
         }
+        while let Poll::Ready(Some(reply)) = self.icmp_resp_rx.poll_recv(cx) {
+            self.send_icmp_echo_reply(&reply);
+            progress = true;
+        }
 
         // 2. Process incoming packets from gotatun
         for _ in 0..IP_PACKET_QUEUE {
@@ -518,6 +625,34 @@ impl ServerStack {
                         let bytes_pkt = packet.into_bytes();
                         let parsed = inspect_packet(&bytes_pkt);
                         match parsed {
+                            Some(PacketType::IcmpEcho {
+                                src,
+                                dst,
+                                ident,
+                                seq,
+                                payload,
+                            }) => {
+                                if self.configured_addrs.contains(&dst) {
+                                    self.send_icmp_echo_reply(&IcmpEchoReply {
+                                        src: dst,
+                                        dst: src,
+                                        ident,
+                                        seq,
+                                        payload,
+                                    });
+                                } else {
+                                    let _ = self.icmp_tx.try_send(IncomingIcmpEcho {
+                                        src,
+                                        dst,
+                                        ident,
+                                        seq,
+                                        payload,
+                                        reply_tx: self.icmp_resp_tx.clone(),
+                                    });
+                                }
+                                progress = true;
+                                continue;
+                            }
                             Some(PacketType::Udp { src, dst, payload }) => {
                                 let mut clean = false;
                                 if let Some(tx) = self.udp_sessions.get(&(src, dst)) {
@@ -778,6 +913,94 @@ impl ServerStack {
             _ => {}
         }
     }
+
+    fn send_icmp_echo_reply(&mut self, reply: &IcmpEchoReply) {
+        if let Some(buf) = build_icmp_echo_reply(reply) {
+            if let Ok(packet) = Packet::from_bytes(BytesMut::from(&buf[..])).try_into_ip() {
+                let _ = self.device.tx.try_send(packet);
+            }
+        }
+    }
+}
+
+fn internet_checksum(mut sum: u32, data: &[u8]) -> u16 {
+    let mut chunks = data.chunks_exact(2);
+    for c in &mut chunks {
+        sum = sum.wrapping_add(u32::from(u16::from_be_bytes([c[0], c[1]])));
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        sum = sum.wrapping_add(u32::from(last) << 8);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn build_icmp_echo_reply(reply: &IcmpEchoReply) -> Option<Vec<u8>> {
+    match (reply.src, reply.dst) {
+        (IpAddr::V4(src_v4), IpAddr::V4(dst_v4)) => {
+            let icmp_len = 8usize.checked_add(reply.payload.len())?;
+            let total_len = 20usize.checked_add(icmp_len)?;
+            if total_len > u16::MAX as usize {
+                return None;
+            }
+            let mut buf = vec![0u8; total_len];
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf[..total_len]);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(total_len as u16);
+            ip.set_next_header(smoltcp::wire::IpProtocol::Icmp);
+            ip.set_hop_limit(64);
+            ip.set_src_addr(src_v4);
+            ip.set_dst_addr(dst_v4);
+            ip.fill_checksum();
+
+            buf[20] = 0; // Echo Reply
+            buf[21] = 0; // Code 0
+            buf[24..26].copy_from_slice(&reply.ident.to_be_bytes());
+            buf[26..28].copy_from_slice(&reply.seq.to_be_bytes());
+            buf[28..].copy_from_slice(&reply.payload);
+            let csum = internet_checksum(0, &buf[20..]);
+            buf[22..24].copy_from_slice(&csum.to_be_bytes());
+            Some(buf)
+        }
+        (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => {
+            let icmp_len = 8usize.checked_add(reply.payload.len())?;
+            let total_len = 40usize.checked_add(icmp_len)?;
+            if icmp_len > u16::MAX as usize {
+                return None;
+            }
+            let mut buf = vec![0u8; total_len];
+            let mut ip = Ipv6Packet::new_unchecked(&mut buf[..total_len]);
+            ip.set_version(6);
+            ip.set_payload_len(icmp_len as u16);
+            ip.set_next_header(smoltcp::wire::IpProtocol::Icmpv6);
+            ip.set_hop_limit(64);
+            ip.set_src_addr(src_v6);
+            ip.set_dst_addr(dst_v6);
+
+            buf[40] = 129; // ICMPv6 Echo Reply
+            buf[41] = 0;
+            buf[44..46].copy_from_slice(&reply.ident.to_be_bytes());
+            buf[46..48].copy_from_slice(&reply.seq.to_be_bytes());
+            buf[48..].copy_from_slice(&reply.payload);
+
+            let mut pseudo = 0u32;
+            for b in src_v6.octets().chunks_exact(2) {
+                pseudo += u32::from(u16::from_be_bytes([b[0], b[1]]));
+            }
+            for b in dst_v6.octets().chunks_exact(2) {
+                pseudo += u32::from(u16::from_be_bytes([b[0], b[1]]));
+            }
+            pseudo += icmp_len as u32;
+            pseudo += 58u32;
+            let csum = internet_checksum(pseudo, &buf[40..]);
+            buf[42..44].copy_from_slice(&csum.to_be_bytes());
+            Some(buf)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -792,6 +1015,8 @@ mod tests {
         let (tcp_tx, mut tcp_rx) = mpsc::channel(16);
         let (udp_tx, _udp_rx) = mpsc::channel(16);
         let (udp_resp_tx, udp_resp_rx) = mpsc::channel(16);
+        let (icmp_tx, _icmp_rx) = mpsc::channel(16);
+        let (icmp_resp_tx, icmp_resp_rx) = mpsc::channel(16);
         let stop = Stop::new();
         let wake = Arc::new(Notify::new());
 
@@ -812,6 +1037,9 @@ mod tests {
             udp_tx,
             udp_resp_tx,
             udp_resp_rx,
+            icmp_tx,
+            icmp_resp_tx,
+            icmp_resp_rx,
             stop,
             wake,
         );
@@ -860,5 +1088,149 @@ mod tests {
         assert_eq!(out_tcp.dst_port(), 12345);
         assert!(out_ip.verify_checksum());
         assert!(out_tcp.verify_checksum(&out_ip.src_addr().into(), &out_ip.dst_addr().into()));
+    }
+
+    #[tokio::test]
+    async fn icmp_echo_replies_locally_only_for_server_ip_and_forwards_remote() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let (incoming_tx, incoming_rx) = mpsc::channel(16);
+        let (tcp_tx, _tcp_rx) = mpsc::channel(16);
+        let (udp_tx, _udp_rx) = mpsc::channel(16);
+        let (udp_resp_tx, udp_resp_rx) = mpsc::channel(16);
+        let (icmp_tx, mut icmp_rx) = mpsc::channel(16);
+        let (icmp_resp_tx, icmp_resp_rx) = mpsc::channel(16);
+        let cfg = ServerConfig {
+            secret_key: KeyMaterial::parse("EGs4lTSJPmgELx6YiJAmPR2meWi6bY+e9rTdCipSj10=").unwrap(),
+            peers: vec![],
+            addresses: vec!["10.0.0.1".parse().unwrap(), "fd00::1".parse().unwrap()],
+            listen_addr: "127.0.0.1:51820".parse().unwrap(),
+            mtu: 1420,
+            reserved: [0; 3],
+        };
+        let mut stack = ServerStack::new(
+            &cfg,
+            tx,
+            incoming_rx,
+            tcp_tx,
+            udp_tx,
+            udp_resp_tx,
+            udp_resp_rx,
+            icmp_tx,
+            icmp_resp_tx,
+            icmp_resp_rx,
+            Stop::new(),
+            Arc::new(Notify::new()),
+        );
+
+        let make_echo_v4 = |dst: &str, ident: u16, seq: u16| {
+            let mut buf = [0u8; 32];
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf[..]);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(32);
+            ip.set_next_header(IpProtocol::Icmp);
+            ip.set_hop_limit(64);
+            ip.set_src_addr("10.0.0.2".parse().unwrap());
+            ip.set_dst_addr(dst.parse().unwrap());
+            ip.fill_checksum();
+            buf[20] = 8;
+            buf[24..26].copy_from_slice(&ident.to_be_bytes());
+            buf[26..28].copy_from_slice(&seq.to_be_bytes());
+            buf[28..32].copy_from_slice(b"ping");
+            let csum = internet_checksum(0, &buf[20..]);
+            buf[22..24].copy_from_slice(&csum.to_be_bytes());
+            Packet::from_bytes(BytesMut::from(&buf[..]))
+                .try_into_ip()
+                .unwrap()
+        };
+
+        // 1. Pinging the server's own IP gets an immediate local reply.
+        incoming_tx
+            .send(make_echo_v4("10.0.0.1", 7, 1))
+            .await
+            .unwrap();
+        let _ = poll_fn(|cx| stack.drive(cx)).await;
+        let out = rx.try_recv().expect("local echo reply");
+        let b = out.into_bytes();
+        let ip = Ipv4Packet::new_checked(&b[..]).unwrap();
+        assert!(ip.verify_checksum());
+        assert_eq!(ip.payload()[0], 0); // Echo Reply
+        assert_eq!(internet_checksum(0, ip.payload()), 0);
+        assert!(icmp_rx.try_recv().is_err());
+
+        // 2. Pinging a remote IP produces NO fake reply until handler replies.
+        incoming_tx
+            .send(make_echo_v4("198.51.100.42", 9, 2))
+            .await
+            .unwrap();
+        let _ = poll_fn(|cx| stack.drive(cx)).await;
+        assert!(rx.try_recv().is_err());
+        let inc = icmp_rx.try_recv().expect("forwarded remote icmp echo");
+        assert_eq!(inc.dst, "198.51.100.42".parse::<IpAddr>().unwrap());
+        assert_eq!((inc.ident, inc.seq), (9, 2));
+        inc.reply(b"ping".to_vec()).await;
+        let _ = poll_fn(|cx| stack.drive(cx)).await;
+        let out2 = rx.try_recv().expect("forwarded echo reply");
+        let b2 = out2.into_bytes();
+        let ip2 = Ipv4Packet::new_checked(&b2[..]).unwrap();
+        assert!(ip2.verify_checksum());
+        assert_eq!(
+            ip2.src_addr(),
+            "198.51.100.42".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(ip2.payload()[0], 0);
+        assert_eq!(internet_checksum(0, ip2.payload()), 0);
+    }
+
+    #[test]
+    fn icmpv6_echo_request_and_reply_round_trip() {
+        let mut req = vec![0u8; 52];
+        let mut ip = Ipv6Packet::new_unchecked(&mut req[..]);
+        ip.set_version(6);
+        ip.set_payload_len(12);
+        ip.set_next_header(IpProtocol::Icmpv6);
+        ip.set_hop_limit(64);
+        ip.set_src_addr("2001:db8::1".parse().unwrap());
+        ip.set_dst_addr("2001:db8::2".parse().unwrap());
+        req[40] = 128;
+        req[44..46].copy_from_slice(&42u16.to_be_bytes());
+        req[46..48].copy_from_slice(&3u16.to_be_bytes());
+        req[48..52].copy_from_slice(b"test");
+
+        let parsed = inspect_packet(&req).expect("parsed icmpv6 echo");
+        let PacketType::IcmpEcho {
+            src,
+            dst,
+            ident,
+            seq,
+            payload,
+        } = parsed
+        else {
+            panic!("expected IcmpEcho");
+        };
+        assert_eq!((ident, seq), (42, 3));
+        assert_eq!(payload, b"test");
+
+        let reply_bytes = build_icmp_echo_reply(&IcmpEchoReply {
+            src: dst,
+            dst: src,
+            ident,
+            seq,
+            payload,
+        })
+        .expect("icmpv6 reply");
+        assert_eq!(reply_bytes[40], 129);
+        let reply_ip = Ipv6Packet::new_checked(&reply_bytes[..]).unwrap();
+        let src_v6 = reply_ip.src_addr();
+        let dst_v6 = reply_ip.dst_addr();
+        let mut pseudo = 0u32;
+        for c in src_v6.octets().chunks_exact(2) {
+            pseudo += u32::from(u16::from_be_bytes([c[0], c[1]]));
+        }
+        for c in dst_v6.octets().chunks_exact(2) {
+            pseudo += u32::from(u16::from_be_bytes([c[0], c[1]]));
+        }
+        pseudo += 12 + 58;
+        assert_eq!(internet_checksum(pseudo, reply_ip.payload()), 0);
     }
 }

@@ -248,7 +248,9 @@ async fn relay_udp(
         _ => return std::future::pending().await,
     };
     let cone = ConeUdp::open(ctx.router.clone(), &decision).await?;
-    let traffic = stats::get().traffic(&ctx.tag, email, level, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, email, level, &decision.tag)
+        .with_access_close(decision.access_close.clone());
     let activity = Activity::new();
     if let Ok(target) = cone.target(&host, port).await {
         cone.send_to(&first.payload, target).await?;
@@ -330,7 +332,9 @@ where
     // Only blackhole's http response gets here; connect plays it back.
     ctx.sniffing.override_host(&early, &mut host);
     let target = outbound::connect(&ctx.router, &decision, &host, port).await?;
-    let traffic = stats::get().traffic(&ctx.tag, email, level, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, email, level, &decision.tag)
+        .with_access_close(decision.access_close.clone());
     let (mut target_r, mut target_w) = tokio::io::split(target);
     if !early.is_empty() {
         target_w
@@ -518,7 +522,9 @@ where
             }
         },
     };
-    let traffic = stats::get().traffic(&ctx.tag, email, level, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, email, level, &decision.tag)
+        .with_access_close(decision.access_close.clone());
     let activity = Activity::new();
     let (target_r, mut target_w) = tokio::io::split(Touch {
         inner: target,

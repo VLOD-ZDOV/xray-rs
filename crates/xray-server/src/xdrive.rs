@@ -669,14 +669,46 @@ pub struct WalWriter {
     active_uploads: Arc<AtomicUsize>,
     upload_done: Arc<Notify>,
     cancel_token: CancellationToken,
+    last_observed_cleared: Arc<AtomicU64>,
+    stream_start: Instant,
+    last_peer_activity_ms: Arc<AtomicU64>,
+    peer_stalled: Arc<AtomicBool>,
+}
+
+fn max_in_flight_segments(params: &XdriveParams) -> usize {
+    params.concurrency.saturating_mul(2).max(16)
 }
 
 impl WalWriter {
+    #[allow(dead_code)]
     pub fn new(
         storage: Arc<LocalStorage>,
         prefix: String,
         params: XdriveParams,
         cancel_token: CancellationToken,
+    ) -> Self {
+        let stream_start = Instant::now();
+        let last_peer_activity_ms = Arc::new(AtomicU64::new(0));
+        let peer_stalled = Arc::new(AtomicBool::new(false));
+        Self::new_with_liveness(
+            storage,
+            prefix,
+            params,
+            cancel_token,
+            stream_start,
+            last_peer_activity_ms,
+            peer_stalled,
+        )
+    }
+
+    pub fn new_with_liveness(
+        storage: Arc<LocalStorage>,
+        prefix: String,
+        params: XdriveParams,
+        cancel_token: CancellationToken,
+        stream_start: Instant,
+        last_peer_activity_ms: Arc<AtomicU64>,
+        peer_stalled: Arc<AtomicBool>,
     ) -> Self {
         let state = Arc::new(Mutex::new(WalWriterState {
             buf: Vec::new(),
@@ -699,10 +731,110 @@ impl WalWriter {
             active_uploads,
             upload_done,
             cancel_token,
+            last_observed_cleared: Arc::new(AtomicU64::new(0)),
+            stream_start,
+            last_peer_activity_ms,
+            peer_stalled,
         };
 
         writer.start_flush_loop();
         writer
+    }
+
+    async fn wait_for_window(&self) -> io::Result<()> {
+        let limit = max_in_flight_segments(&self.params) as u64;
+        let stall_timeout = self
+            .params
+            .hole_timeout
+            .min(self.params.session_ttl)
+            .max(Duration::from_millis(50));
+        let mut delay = self.params.min_poll_interval.max(Duration::from_millis(5));
+        let mut prev_min_seq: Option<i64> = None;
+        let mut prev_count: Option<usize> = None;
+        loop {
+            if self.cancel_token.is_cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "xdrive session cancelled",
+                ));
+            }
+            let seq = {
+                let st = self.state.lock().await;
+                if let Some(ref e) = st.err {
+                    return Err(io::Error::new(e.kind(), e.to_string()));
+                }
+                if st.closed {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed writer"));
+                }
+                st.seq.max(0) as u64
+            };
+            let cleared = self.last_observed_cleared.load(Ordering::Relaxed);
+            if seq.saturating_sub(cleared) < limit {
+                return Ok(());
+            }
+
+            let listed = self.storage.list(&self.prefix).await.unwrap_or_default();
+            let mut count = 0usize;
+            let mut min_seq: Option<i64> = None;
+            for entry in &listed {
+                if let Some((s, suffix)) = parse_entry(entry) {
+                    if suffix == SEG_SUFFIX {
+                        count += 1;
+                        min_seq = Some(min_seq.map_or(s, |cur| cur.min(s)));
+                    }
+                }
+            }
+            let progressed = match (prev_min_seq, min_seq, prev_count) {
+                (Some(pm), Some(m), _) if m > pm => true,
+                (_, _, Some(pc)) if count < pc => true,
+                _ => false,
+            };
+            if progressed {
+                let now_ms = self.stream_start.elapsed().as_millis() as u64;
+                self.last_peer_activity_ms.store(now_ms, Ordering::Relaxed);
+            }
+            prev_min_seq = min_seq;
+            prev_count = Some(count);
+
+            let effective_in_flight =
+                count.saturating_add(self.active_uploads.load(Ordering::SeqCst));
+            if (effective_in_flight as u64) < limit {
+                let new_cleared = seq.saturating_sub(effective_in_flight as u64);
+                self.last_observed_cleared
+                    .fetch_max(new_cleared, Ordering::Relaxed);
+                return Ok(());
+            }
+
+            let now_ms = self.stream_start.elapsed().as_millis() as u64;
+            let last_ms = self.last_peer_activity_ms.load(Ordering::Relaxed);
+            let idle = Duration::from_millis(now_ms.saturating_sub(last_ms));
+            if idle >= stall_timeout {
+                let err = io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "xdrive peer stopped consuming downlink segments",
+                );
+                {
+                    let mut st = self.state.lock().await;
+                    if st.err.is_none() {
+                        st.err = Some(io::Error::new(err.kind(), err.to_string()));
+                    }
+                }
+                self.peer_stalled.store(true, Ordering::Relaxed);
+                self.cancel_token.cancel();
+                return Err(err);
+            }
+
+            tokio::select! {
+                _ = self.cancel_token.cancelled() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "xdrive peer stopped consuming downlink segments",
+                    ));
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(self.params.max_poll_interval.max(Duration::from_millis(10)));
+        }
     }
 
     fn start_flush_loop(&self) {
@@ -826,6 +958,7 @@ impl WalWriter {
     }
 
     pub async fn write(&self, data: &[u8]) -> io::Result<usize> {
+        self.wait_for_window().await?;
         let mut segments = Vec::new();
         {
             let mut st = self.state.lock().await;
@@ -925,18 +1058,47 @@ pub struct WalReader {
 }
 
 impl WalReader {
+    #[allow(dead_code)]
     pub fn new(
         storage: Arc<LocalStorage>,
         prefix: String,
         params: XdriveParams,
         cancel_token: CancellationToken,
     ) -> Self {
+        Self::new_with_liveness(
+            storage,
+            prefix,
+            params,
+            cancel_token,
+            Instant::now(),
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    pub fn new_with_liveness(
+        storage: Arc<LocalStorage>,
+        prefix: String,
+        params: XdriveParams,
+        cancel_token: CancellationToken,
+        stream_start: Instant,
+        last_peer_activity_ms: Arc<AtomicU64>,
+    ) -> Self {
         let (chunk_tx, chunk_rx) = mpsc::channel(params.concurrency.max(1));
         let wake_tx = Arc::new(Notify::new());
 
         let wake_rx = Arc::clone(&wake_tx);
         tokio::spawn(async move {
-            Self::run_poll_loop(storage, prefix, params, chunk_tx, wake_rx, cancel_token).await;
+            Self::run_poll_loop(
+                storage,
+                prefix,
+                params,
+                chunk_tx,
+                wake_rx,
+                cancel_token,
+                stream_start,
+                last_peer_activity_ms,
+            )
+            .await;
         });
 
         Self { chunk_rx, wake_tx }
@@ -946,6 +1108,7 @@ impl WalReader {
         self.wake_tx.notify_one();
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_poll_loop(
         storage: Arc<LocalStorage>,
         prefix: String,
@@ -953,6 +1116,8 @@ impl WalReader {
         chunk_tx: mpsc::Sender<io::Result<Bytes>>,
         wake_rx: Arc<Notify>,
         cancel_token: CancellationToken,
+        stream_start: Instant,
+        last_peer_activity_ms: Arc<AtomicU64>,
     ) {
         let mut seq: i64 = 0;
         let mut delay = params.min_poll_interval;
@@ -985,6 +1150,8 @@ impl WalReader {
                     if advanced {
                         active = Instant::now();
                         delay = params.min_poll_interval;
+                        last_peer_activity_ms
+                            .store(stream_start.elapsed().as_millis() as u64, Ordering::Relaxed);
                     } else if active.elapsed() < params.eager_window {
                         delay = params.min_poll_interval;
                     } else {
@@ -1135,20 +1302,49 @@ pub struct XdriveStream {
 }
 
 impl XdriveStream {
+    #[allow(dead_code)]
     pub fn new(
         storage: Arc<LocalStorage>,
         write_prefix: String,
         read_prefix: String,
         params: XdriveParams,
     ) -> Self {
+        Self::new_with_stall_flag(
+            storage,
+            write_prefix,
+            read_prefix,
+            params,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn new_with_stall_flag(
+        storage: Arc<LocalStorage>,
+        write_prefix: String,
+        read_prefix: String,
+        params: XdriveParams,
+        peer_stalled: Arc<AtomicBool>,
+    ) -> Self {
         let cancel_token = CancellationToken::new();
-        let writer = Arc::new(WalWriter::new(
+        let stream_start = Instant::now();
+        let last_peer_activity_ms = Arc::new(AtomicU64::new(0));
+        let writer = Arc::new(WalWriter::new_with_liveness(
             storage.clone(),
             write_prefix,
             params.clone(),
             cancel_token.clone(),
+            stream_start,
+            Arc::clone(&last_peer_activity_ms),
+            peer_stalled,
         ));
-        let reader = WalReader::new(storage, read_prefix, params, cancel_token.clone());
+        let reader = WalReader::new_with_liveness(
+            storage,
+            read_prefix,
+            params,
+            cancel_token.clone(),
+            stream_start,
+            last_peer_activity_ms,
+        );
 
         Self {
             writer,
@@ -1482,13 +1678,23 @@ pub async fn start_inbound(
                 tokio::spawn(async move {
                     let write_prefix = format!("{STREAMS_DIR}/{sess}/{DOWNLINK_DIR}");
                     let read_prefix = format!("{STREAMS_DIR}/{sess}/{UPLINK_DIR}");
-                    let stream = XdriveStream::new(storage, write_prefix, read_prefix, params);
+                    let peer_stalled = Arc::new(AtomicBool::new(false));
+                    let stream = XdriveStream::new_with_stall_flag(
+                        storage.clone(),
+                        write_prefix,
+                        read_prefix,
+                        params,
+                        Arc::clone(&peer_stalled),
+                    );
                     let peer = "127.0.0.1:0".parse().unwrap();
                     let tls = crate::fallback::TlsInfo::default();
 
                     let res = crate::vless::serve_stream(stream, &vless_ctx, peer, &tls).await;
                     if let Err(e) = res {
                         crate::log::debug!("xdrive session {sess} closed: {e}");
+                    }
+                    if peer_stalled.load(Ordering::Relaxed) {
+                        let _ = storage.delete(&format!("{STREAMS_DIR}/{sess}")).await;
                     }
                     active_set.lock().await.remove(&sess);
                 });
@@ -1736,6 +1942,58 @@ mod tests {
         storage.delete("foo/bar/baz.txt").await.unwrap();
         assert_eq!(storage.get("foo/bar/baz.txt").await.unwrap(), None);
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn downlink_backpressure_aborts_when_client_stops_consuming() {
+        let temp_dir = std::env::temp_dir().join(format!("xdrive-bp-{}", rand::random::<u64>()));
+        let storage = Arc::new(LocalStorage::new(&temp_dir).unwrap());
+        let params = XdriveParams {
+            segment_bytes: 1024,
+            concurrency: 2,
+            flush_interval: Duration::from_millis(10),
+            min_poll_interval: Duration::from_millis(15),
+            max_poll_interval: Duration::from_millis(40),
+            hole_timeout: Duration::from_millis(250),
+            session_ttl: Duration::from_secs(10),
+            ..XdriveParams::default()
+        };
+        let max_in_flight = max_in_flight_segments(&params);
+        let peer_stalled = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let writer = WalWriter::new_with_liveness(
+            storage.clone(),
+            "streams/s1/s2c".to_owned(),
+            params,
+            cancel,
+            Instant::now(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::clone(&peer_stalled),
+        );
+
+        let chunk = vec![0xABu8; 1024];
+        let mut timed_out = false;
+        for _ in 0..(max_in_flight + 8) {
+            match writer.write(&chunk).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    timed_out = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected write error: {e}"),
+            }
+        }
+        assert!(timed_out, "expected TimedOut when peer stops consuming");
+        assert!(peer_stalled.load(Ordering::Relaxed));
+
+        let listed = storage.list("streams/s1/s2c").await.unwrap();
+        assert!(
+            listed.len() <= max_in_flight + 2,
+            "stored too many unconsumed segments: {} > {}",
+            listed.len(),
+            max_in_flight
+        );
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 

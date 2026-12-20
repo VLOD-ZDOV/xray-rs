@@ -1872,6 +1872,8 @@
         "noGRPCHeader",
         "noSSEHeader",
         "scMaxEachPostBytes",
+        "scMaxEachDownBytes",
+        "scDownWindow",
         "scMinPostsIntervalMs",
         "scMaxConcurrentPosts",
         "scMaxBufferedPosts",

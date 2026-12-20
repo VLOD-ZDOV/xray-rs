@@ -40,12 +40,14 @@ const SHADOWSOCKS_ACCOUNT: &str = "xray.proxy.shadowsocks.Account";
 const SHADOWSOCKS_2022_ACCOUNT: &str = "xray.proxy.shadowsocks_2022.Account";
 const HYSTERIA_ACCOUNT: &str = "xray.proxy.hysteria.account.Account";
 const HYSTERIA_ACCOUNT_ALT: &str = "xray.proxy.hysteria.Account";
+const SOCKS_ACCOUNT: &str = "xray.proxy.socks.Account";
 const MAX_REQUEST: usize = 1 << 20;
 
 // grpc-status codes.
 const UNKNOWN: u8 = 2;
 const NOT_FOUND: u8 = 5;
 const INVALID_ARGUMENT: u8 = 3;
+const FAILED_PRECONDITION: u8 = 9;
 const UNIMPLEMENTED: u8 = 12;
 
 #[derive(Clone, PartialEq, Message)]
@@ -662,6 +664,14 @@ pub struct SocksServerConfigProto {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct SocksAccount {
+    #[prost(string, tag = "1")]
+    pub username: String,
+    #[prost(string, tag = "2")]
+    pub password: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct HttpServerConfigProto {
     #[prost(uint32, tag = "4")]
     pub user_level: u32,
@@ -745,6 +755,29 @@ pub struct GetOutboundStatusResponse {
     #[prost(message, optional, tag = "1")]
     pub status: Option<ObservationResultProto>,
 }
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ProbeOutboundsRequest {
+    #[prost(string, repeated, tag = "1")]
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ProbeOutboundsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub status: Vec<OutboundStatusProto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct UpdateSubjectSelectorRequest {
+    #[prost(string, repeated, tag = "1")]
+    pub subject_selector: Vec<String>,
+    #[prost(bool, tag = "2")]
+    pub probe_now: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct UpdateSubjectSelectorResponse {}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct ObservationResultProto {
@@ -2129,6 +2162,25 @@ async fn handle_router(method: &str, message: Bytes, router: &Arc<Router>) -> Re
     }
 }
 
+fn outbound_status_to_proto(s: crate::observatory::OutboundStatus) -> OutboundStatusProto {
+    OutboundStatusProto {
+        alive: s.alive,
+        delay: s.delay,
+        last_error_reason: s.last_error_reason,
+        outbound_tag: s.outbound_tag,
+        last_seen_time: s.last_seen_time,
+        last_try_time: s.last_try_time,
+        health_ping: s.health_ping.map(|h| HealthPingMeasurementResultProto {
+            all: h.all,
+            fail: h.fail,
+            deviation: h.deviation,
+            average: h.average,
+            max: h.max,
+            min: h.min,
+        }),
+    }
+}
+
 async fn handle_observatory(
     method: &str,
     message: Bytes,
@@ -2140,22 +2192,7 @@ async fn handle_observatory(
                 let status_list = if let Some(obs) = observatory {
                     obs.get_observation()
                         .into_iter()
-                        .map(|s| OutboundStatusProto {
-                            alive: s.alive,
-                            delay: s.delay,
-                            last_error_reason: s.last_error_reason,
-                            outbound_tag: s.outbound_tag,
-                            last_seen_time: s.last_seen_time,
-                            last_try_time: s.last_try_time,
-                            health_ping: s.health_ping.map(|h| HealthPingMeasurementResultProto {
-                                all: h.all,
-                                fail: h.fail,
-                                deviation: h.deviation,
-                                average: h.average,
-                                max: h.max,
-                                min: h.min,
-                            }),
-                        })
+                        .map(outbound_status_to_proto)
                         .collect()
                 } else {
                     Vec::new()
@@ -2166,6 +2203,33 @@ async fn handle_observatory(
                     }),
                 };
                 reply(&resp)
+            }
+            Err(e) => status(INVALID_ARGUMENT, &e.to_string()),
+        },
+        "ProbeOutbounds" => match ProbeOutboundsRequest::decode(message) {
+            Ok(req) => {
+                let Some(obs) = observatory else {
+                    return status(FAILED_PRECONDITION, "observatory is not enabled");
+                };
+                let updated = obs.probe_outbounds(&req.tags).await;
+                let resp = ProbeOutboundsResponse {
+                    status: updated.into_iter().map(outbound_status_to_proto).collect(),
+                };
+                reply(&resp)
+            }
+            Err(e) => status(INVALID_ARGUMENT, &e.to_string()),
+        },
+        "UpdateSubjectSelector" => match UpdateSubjectSelectorRequest::decode(message) {
+            Ok(req) => {
+                let Some(obs) = observatory else {
+                    return status(FAILED_PRECONDITION, "observatory is not enabled");
+                };
+                let selectors = req.subject_selector;
+                obs.update_subject_selector(selectors.clone());
+                if req.probe_now {
+                    let _ = obs.probe_matching_selectors().await;
+                }
+                reply(&UpdateSubjectSelectorResponse {})
             }
             Err(e) => status(INVALID_ARGUMENT, &e.to_string()),
         },
@@ -2943,6 +3007,10 @@ fn add_user_to_inbound(user: ProtocolUser, ctx: &Context) -> Result<(), String> 
                 testseed: xray_proxy::vless::DEFAULT_VISION_SEED,
             })
         }
+        SOCKS_ACCOUNT => {
+            let account = SocksAccount::decode(account.value).map_err(|e| e.to_string())?;
+            ctx.add_socks_account(account.username, account.password, user.email, user.level)
+        }
         SHADOWSOCKS_ACCOUNT => {
             let account = ShadowsocksAccount::decode(account.value).map_err(|e| e.to_string())?;
             let top = ctx
@@ -3326,6 +3394,9 @@ mod tests {
             port: 1234,
             users: std::sync::RwLock::new(Vec::new()),
             hysteria_users: std::sync::RwLock::new(Vec::new()),
+            socks_auth: std::sync::RwLock::new(Arc::new(
+                xray_proxy::inbound::SocksInboundAuth::NoAuth,
+            )),
             ss_users: std::sync::RwLock::new(Vec::new()),
             ss_method: std::sync::RwLock::new(Some("aes-128-gcm".into())),
             ss_password: std::sync::RwLock::new(None),
@@ -3755,6 +3826,9 @@ mod tests {
                 testseed: xray_proxy::vless::DEFAULT_VISION_SEED,
             }]),
             hysteria_users: std::sync::RwLock::new(Vec::new()),
+            socks_auth: std::sync::RwLock::new(Arc::new(
+                xray_proxy::inbound::SocksInboundAuth::NoAuth,
+            )),
             ss_users: std::sync::RwLock::new(Vec::new()),
             ss_method: std::sync::RwLock::new(None),
             ss_password: std::sync::RwLock::new(None),
@@ -3952,5 +4026,122 @@ mod tests {
         assert_eq!(list_resp.inbounds[0].tag, "vless-in");
         assert!(list_resp.inbounds[0].receiver_settings.is_none());
         assert!(list_resp.inbounds[0].proxy_settings.is_none());
+    }
+
+    #[tokio::test]
+    async fn socks_account_dynamic_add_duplicate_and_remove() {
+        let router = Arc::new(Router::build(&serde_json::json!({}), &[]).unwrap());
+        let ctx = Context {
+            tag: "socks-in".into(),
+            protocol: "socks",
+            port: 1080,
+            users: std::sync::RwLock::new(Vec::new()),
+            hysteria_users: std::sync::RwLock::new(Vec::new()),
+            socks_auth: std::sync::RwLock::new(Arc::new(
+                xray_proxy::inbound::SocksInboundAuth::NoAuth,
+            )),
+            ss_users: std::sync::RwLock::new(Vec::new()),
+            ss_method: std::sync::RwLock::new(None),
+            ss_password: std::sync::RwLock::new(None),
+            router,
+            sniffing: Default::default(),
+            fallbacks: Vec::new(),
+            fallback_index: Default::default(),
+            vmess_filter: Arc::new(std::sync::Mutex::new(
+                xray_proxy::vmess::server::AuthIdFilter::default_vmess(),
+            )),
+            ss2022_salt_pool: Arc::new(std::sync::Mutex::new(
+                xray_proxy::shadowsocks2022::SaltPool::default_ss2022(),
+            )),
+            vless_encryption: None,
+            vmess_keys: Default::default(),
+            user_index: Default::default(),
+            ss_users_version: std::sync::atomic::AtomicU64::new(0),
+        };
+
+        let acc = SocksAccount {
+            username: "alice".into(),
+            password: "secret".into(),
+        };
+        let user = ProtocolUser {
+            level: 0,
+            email: "alice".into(),
+            account: Some(TypedMessage {
+                r#type: SOCKS_ACCOUNT.into(),
+                value: acc.encode_to_vec().into(),
+            }),
+        };
+        add_user_to_inbound(user.clone(), &ctx).unwrap();
+        match &*ctx.socks_auth() {
+            xray_proxy::inbound::SocksInboundAuth::Password(list) => {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].user(), b"alice");
+                assert_eq!(list[0].pass(), b"secret");
+            }
+            _ => panic!("expected password auth after dynamic add"),
+        }
+        let dup = add_user_to_inbound(user, &ctx).unwrap_err();
+        assert!(dup.contains("already exists"), "unexpected error: {dup}");
+
+        ctx.remove_user("alice").unwrap();
+        assert!(matches!(
+            &*ctx.socks_auth(),
+            xray_proxy::inbound::SocksInboundAuth::NoAuth
+        ));
+    }
+
+    #[tokio::test]
+    async fn observatory_probe_and_selector_rpcs_work_at_runtime() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let cfg = serde_json::json!({
+            "outbounds": [{"tag": "proxy-a", "protocol": "freedom"}],
+            "observatory": {
+                "subjectSelector": ["other-"],
+                "probeURL": format!("http://127.0.0.1:{port}/generate_204"),
+                "probeInterval": "10m"
+            }
+        });
+        let router = Arc::new(Router::build(&cfg, &[]).unwrap());
+        let obs = crate::observatory::Observatory::from_config(&cfg)
+            .unwrap()
+            .unwrap();
+        obs.set_router(router);
+        let obs_opt = Some(obs.clone());
+
+        // Initially selector doesn't match "proxy-a".
+        let req = ProbeOutboundsRequest {
+            tags: vec!["proxy-a".into()],
+        };
+        let resp = handle_observatory("ProbeOutbounds", req.encode_to_vec().into(), &obs_opt).await;
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let decoded = ProbeOutboundsResponse::decode(unframe(bytes).unwrap()).unwrap();
+        assert!(decoded.status.is_empty());
+
+        // Update selector at runtime and trigger immediate probe.
+        let sel_req = UpdateSubjectSelectorRequest {
+            subject_selector: vec!["proxy-".into()],
+            probe_now: true,
+        };
+        let resp = handle_observatory(
+            "UpdateSubjectSelector",
+            sel_req.encode_to_vec().into(),
+            &obs_opt,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let st = obs.get_status_for("proxy-a").expect("proxy-a probed");
+        assert!(st.alive);
     }
 }

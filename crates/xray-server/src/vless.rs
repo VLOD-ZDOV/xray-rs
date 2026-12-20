@@ -616,8 +616,57 @@ pub(crate) async fn read_first<R: AsyncRead + Unpin>(reader: &mut R, early: &mut
 /// read, as Xray's sniffers do when they do not return `ErrProtoNeedMoreData`.
 fn sniff_needs_more(payload: &[u8]) -> bool {
     if payload.len() >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
-        let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
-        return 5 + record_len > payload.len() && 5 + record_len <= SNIFF_BUFFER_SIZE;
+        if payload.len() >= SNIFF_BUFFER_SIZE {
+            return false;
+        }
+        let mut offset = 0usize;
+        let mut hs_bytes = 0usize;
+        let mut hs_head = [0u8; 4];
+        let mut hs_head_len = 0usize;
+        let mut target_hs_len: Option<usize> = None;
+
+        while offset < payload.len() {
+            if payload.len() - offset < 5 {
+                return true;
+            }
+            if payload[offset] != 0x16 || payload[offset + 1] != 0x03 {
+                return false;
+            }
+            let record_len = usize::from(u16::from_be_bytes([
+                payload[offset + 3],
+                payload[offset + 4],
+            ]));
+            let record_end = offset.saturating_add(5).saturating_add(record_len);
+            if record_end > payload.len() {
+                return record_end <= SNIFF_BUFFER_SIZE;
+            }
+            let body = &payload[offset + 5..record_end];
+            if hs_head_len < 4 {
+                let take = (4 - hs_head_len).min(body.len());
+                hs_head[hs_head_len..hs_head_len + take].copy_from_slice(&body[..take]);
+                hs_head_len += take;
+                if hs_head_len == 4 {
+                    if hs_head[0] != 0x01 {
+                        return false;
+                    }
+                    let body_len = (usize::from(hs_head[1]) << 16)
+                        | (usize::from(hs_head[2]) << 8)
+                        | usize::from(hs_head[3]);
+                    target_hs_len = Some(4usize.saturating_add(body_len));
+                }
+            }
+            hs_bytes = hs_bytes.saturating_add(body.len());
+            offset = record_end;
+            if let Some(target) = target_hs_len {
+                if hs_bytes >= target {
+                    return false;
+                }
+            }
+        }
+        return match target_hs_len {
+            Some(target) => hs_bytes < target && target <= SNIFF_BUFFER_SIZE,
+            None => hs_head_len < 4 || hs_head[0] == 0x01,
+        };
     }
     const METHODS: [&[u8]; 9] = [
         b"GET ",
@@ -677,6 +726,7 @@ pub struct Context {
     pub ss_method: RwLock<Option<String>>,
     pub ss_password: RwLock<Option<String>>,
     pub hysteria_users: RwLock<Vec<HysteriaUser>>,
+    pub socks_auth: RwLock<Arc<xray_proxy::inbound::SocksInboundAuth>>,
     pub router: Arc<Router>,
     pub sniffing: Sniffing,
     pub fallbacks: Vec<crate::config::Fallback>,
@@ -818,6 +868,62 @@ impl Context {
         Ok(())
     }
 
+    pub fn socks_auth(&self) -> Arc<xray_proxy::inbound::SocksInboundAuth> {
+        self.socks_auth
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn add_socks_account(
+        &self,
+        username: String,
+        password: String,
+        email: String,
+        level: u32,
+    ) -> Result<(), String> {
+        if username.is_empty() {
+            return Err("Username must not be empty.".into());
+        }
+        let account =
+            xray_proxy::inbound::SocksAccount::new(username.as_bytes(), password.as_bytes())
+                .ok_or_else(|| "Username and password must be at most 255 bytes.".to_string())?;
+        let user_key = if email.is_empty() {
+            username.clone()
+        } else {
+            email
+        };
+        let mut users = self.users_mut();
+        let mut auth_guard = self
+            .socks_auth
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut accounts = match &**auth_guard {
+            xray_proxy::inbound::SocksInboundAuth::NoAuth => Vec::new(),
+            xray_proxy::inbound::SocksInboundAuth::Password(list) => list.clone(),
+        };
+        if accounts.iter().any(|a| a.user() == username.as_bytes()) {
+            return Err(format!("User {username} already exists."));
+        }
+        accounts.push(account);
+        *auth_guard = Arc::new(xray_proxy::inbound::SocksInboundAuth::Password(accounts));
+        if !users
+            .iter()
+            .any(|u| u.email.eq_ignore_ascii_case(&user_key))
+        {
+            users.push(User {
+                id: crate::config::user_id(&user_key),
+                hash: [0u8; 56],
+                email: user_key,
+                level,
+                flow: String::new(),
+                reverse: None,
+                testseed: DEFAULT_VISION_SEED,
+            });
+        }
+        Ok(())
+    }
+
     pub fn remove_user(&self, email: &str) -> Result<(), String> {
         if email.is_empty() {
             return Err("Email must not be empty.".into());
@@ -831,6 +937,10 @@ impl Context {
             .hysteria_users
             .write()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut socks_auth = self
+            .socks_auth
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let before_u = users.len();
         users.retain(|u| !u.email.eq_ignore_ascii_case(email));
         let before_ss = ss_users.len();
@@ -841,7 +951,25 @@ impl Context {
         }
         let before_h = h_users.len();
         h_users.retain(|u| !u.email.eq_ignore_ascii_case(email));
-        if users.len() == before_u && ss_users.len() == before_ss && h_users.len() == before_h {
+        let mut removed_socks = false;
+        if let xray_proxy::inbound::SocksInboundAuth::Password(list) = &**socks_auth {
+            let mut next = list.clone();
+            let before_s = next.len();
+            next.retain(|a| !a.user().eq_ignore_ascii_case(email.as_bytes()));
+            if next.len() != before_s {
+                removed_socks = true;
+                *socks_auth = Arc::new(if next.is_empty() {
+                    xray_proxy::inbound::SocksInboundAuth::NoAuth
+                } else {
+                    xray_proxy::inbound::SocksInboundAuth::Password(next)
+                });
+            }
+        }
+        if users.len() == before_u
+            && ss_users.len() == before_ss
+            && h_users.len() == before_h
+            && !removed_socks
+        {
             return Err(format!("User {email} not found."));
         }
         Ok(())
@@ -1077,7 +1205,9 @@ where
             return Ok(());
         }
     }
-    let traffic = stats::get().traffic(&ctx.tag, &user.email, user.level, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, &user.email, user.level, &decision.tag)
+        .with_access_close(decision.access_close.clone());
 
     match request.command {
         Command::Tcp => {
@@ -1241,7 +1371,7 @@ impl RouteRequest<'_> {
             vless_route: self.vless_route,
             process_info: router.needs_process.then_some(&proc_cell),
         };
-        let decision = router.route(&query).await;
+        let mut decision = router.route(&query).await;
         let network = if self.network == Network::Tcp {
             "tcp"
         } else {
@@ -1255,7 +1385,7 @@ impl RouteRequest<'_> {
         let to = format!("{network}:{}:{}", label, self.port);
         // Xray's dispatcher logs a routed session as accepted, blackhole or not.
         let accepted = true;
-        log::access(
+        decision.access_close = log::access_tracked(
             self.peer,
             self.from_prefix,
             accepted,
@@ -2026,6 +2156,16 @@ mod tests {
         assert!(!sniff_needs_more(b"\x13BitTorrent protocol"));
         let oversized_tls = [0x16, 0x03, 0x01, 0xff, 0xff];
         assert!(!sniff_needs_more(&oversized_tls));
+
+        // ClientHello (body 60 bytes, total handshake 64 bytes) split across two TLS records.
+        let mut multi = vec![0x16, 0x03, 0x01, 0x00, 0x20, 0x01, 0x00, 0x00, 0x3c];
+        multi.extend(std::iter::repeat_n(0u8, 28)); // first record complete (32 bytes), 32 bytes missing
+        assert!(sniff_needs_more(&multi));
+        multi.extend_from_slice(&[0x16, 0x03, 0x01, 0x00, 0x20]);
+        multi.extend(std::iter::repeat_n(0u8, 10)); // second record partial
+        assert!(sniff_needs_more(&multi));
+        multi.extend(std::iter::repeat_n(0u8, 22)); // second record completes ClientHello
+        assert!(!sniff_needs_more(&multi));
     }
 
     #[test]
@@ -2261,6 +2401,7 @@ mod tests {
             port: 443,
             users: RwLock::new(vec![]),
             hysteria_users: RwLock::new(vec![]),
+            socks_auth: RwLock::new(Arc::new(xray_proxy::inbound::SocksInboundAuth::NoAuth)),
             ss_users: RwLock::new(vec![]),
             ss_method: RwLock::new(None),
             ss_password: RwLock::new(None),

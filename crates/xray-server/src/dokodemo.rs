@@ -103,7 +103,9 @@ where
 
     let policy = crate::policy::for_level(settings.user_level);
     let target_stream = outbound::connect(&ctx.router, &decision, &route_host, port).await?;
-    let traffic = stats::get().traffic(&ctx.tag, "", settings.user_level, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, "", settings.user_level, &decision.tag)
+        .with_access_close(decision.access_close.clone());
     let (mut client_r, mut client_w) = tokio::io::split(stream);
     let (mut target_r, mut target_w) = tokio::io::split(target_stream);
 
@@ -322,7 +324,9 @@ async fn serve_udp_session(
         return Ok(());
     }
     let cone = ConeUdp::open(ctx.router.clone(), &decision).await?;
-    let traffic = stats::get().traffic(&ctx.tag, "", level, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, "", level, &decision.tag)
+        .with_access_close(decision.access_close.clone());
     let activity = Activity::new();
     // The destination is fixed, so resolve it once per session instead of per packet.
     let mut resolved = cone.target(&host, port).await.ok();

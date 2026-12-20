@@ -316,8 +316,9 @@ where
                     }
                     let data = frame.data.as_deref().unwrap_or_default();
                     info.sniffing.override_host(data, &mut host);
-                    let traffic =
-                        stats::get().traffic(&info.tag, &info.email, info.level, &decision.tag);
+                    let traffic = stats::get()
+                        .traffic(&info.tag, &info.email, info.level, &decision.tag)
+                        .with_access_close(decision.access_close.clone());
                     let dial = Dial {
                         level: info.level,
                         router: info.router.clone(),

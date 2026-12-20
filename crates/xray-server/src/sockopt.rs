@@ -91,13 +91,15 @@ pub fn original_destination(stream: &impl AsSock) -> Option<SocketAddr> {
 }
 
 /// Xray's outbound options, set before connecting.
-pub fn apply_dial(socket: &TcpSocket, sockopt: &SockoptSettings) {
+/// Fails closed if `sockopt.interface` cannot be bound, preventing unbound traffic leaks/loops.
+pub fn apply_dial(socket: &TcpSocket, sockopt: &SockoptSettings) -> io::Result<()> {
     let sock = SockRef::from(socket);
     if sockopt.mark != 0 {
         warn("mark", os::set_mark(&sock, sockopt.mark));
     }
     if let Some(iface) = &sockopt.interface {
-        warn("interface", os::bind_device(&sock, iface));
+        os::bind_device(&sock, iface)
+            .map_err(|e| io::Error::new(e.kind(), format!("sockopt.interface {iface:?}: {e}")))?;
     }
     apply_tcp(&sock, sockopt, true);
     if let Some(clamp) = sockopt.tcp_window_clamp {
@@ -128,15 +130,17 @@ pub fn apply_dial(socket: &TcpSocket, sockopt: &SockoptSettings) {
             os::set_transparent(&sock, true).or_else(|_| os::set_transparent(&sock, false));
         warn("tproxy", transparent);
     }
+    Ok(())
 }
 
-pub fn apply_dial_udp(socket: &impl AsSock, sockopt: &SockoptSettings) {
+pub fn apply_dial_udp(socket: &impl AsSock, sockopt: &SockoptSettings) -> io::Result<()> {
     let sock = SockRef::from(socket);
     if sockopt.mark != 0 {
         warn("mark", os::set_mark(&sock, sockopt.mark));
     }
     if let Some(iface) = &sockopt.interface {
-        warn("interface", os::bind_device(&sock, iface));
+        os::bind_device(&sock, iface)
+            .map_err(|e| io::Error::new(e.kind(), format!("sockopt.interface {iface:?}: {e}")))?;
     }
     let net = if os::is_ipv6(&sock) { "udp6" } else { "udp4" };
     apply_custom_sockopts(socket, sockopt, net);
@@ -145,6 +149,7 @@ pub fn apply_dial_udp(socket: &impl AsSock, sockopt: &SockoptSettings) {
             os::set_transparent(&sock, true).or_else(|_| os::set_transparent(&sock, false));
         warn("tproxy", transparent);
     }
+    Ok(())
 }
 
 /// Connects with TCP Fast Open when explicitly enabled: the SYN carries the first write.
@@ -154,7 +159,7 @@ pub async fn connect(
     sockopt: Option<&SockoptSettings>,
 ) -> io::Result<Box<dyn crate::outbound::Stream>> {
     if let Some(sockopt) = sockopt {
-        apply_dial(&socket, sockopt);
+        apply_dial(&socket, sockopt)?;
         if sockopt.tcp_fast_open.is_some_and(|tfo| tfo > 0) {
             let stream = TfoStream::connect_with_socket(socket, addr).await?;
             set_nodelay(&stream);
@@ -334,7 +339,9 @@ pub fn bind_udp(addr: SocketAddr, sockopt: Option<&SockoptSettings>) -> io::Resu
             warn("mark", os::set_mark(&socket, sockopt.mark));
         }
         if let Some(iface) = &sockopt.interface {
-            warn("interface", os::bind_device(&socket, iface));
+            os::bind_device(&socket, iface).map_err(|e| {
+                io::Error::new(e.kind(), format!("sockopt.interface {iface:?}: {e}"))
+            })?;
         }
         let net = if addr.is_ipv6() { "udp6" } else { "udp4" };
         apply_custom_sockopts(&socket, sockopt, net);
@@ -1054,7 +1061,7 @@ mod tests {
             domain_strategy: Some(crate::routing::FreedomStrategy::UseIPv4),
             ..SockoptSettings::default()
         };
-        apply_dial(&s_unset, &unset);
+        apply_dial(&s_unset, &unset).unwrap();
         assert_eq!(
             crate::raw_sockopt::getsockopt_int(&s_unset, libc::IPPROTO_TCP, TCP_FASTOPEN_CONNECT)
                 .unwrap(),
@@ -1065,7 +1072,7 @@ mod tests {
         let zero = crate::config::parse_sockopt(&serde_json::json!({"tcpFastOpen": 0}), "test")
             .unwrap()
             .unwrap();
-        apply_dial(&s_zero, &zero);
+        apply_dial(&s_zero, &zero).unwrap();
         assert_eq!(
             crate::raw_sockopt::getsockopt_int(&s_zero, libc::IPPROTO_TCP, TCP_FASTOPEN_CONNECT)
                 .unwrap(),
@@ -1076,7 +1083,7 @@ mod tests {
         let off = crate::config::parse_sockopt(&serde_json::json!({"tcpFastOpen": false}), "test")
             .unwrap()
             .unwrap();
-        apply_dial(&s_off, &off);
+        apply_dial(&s_off, &off).unwrap();
         assert_eq!(
             crate::raw_sockopt::getsockopt_int(&s_off, libc::IPPROTO_TCP, TCP_FASTOPEN_CONNECT)
                 .unwrap(),
@@ -1087,7 +1094,7 @@ mod tests {
         let on = crate::config::parse_sockopt(&serde_json::json!({"tcpFastOpen": true}), "test")
             .unwrap()
             .unwrap();
-        apply_dial(&s_on, &on);
+        apply_dial(&s_on, &on).unwrap();
         assert_eq!(
             crate::raw_sockopt::getsockopt_int(&s_on, libc::IPPROTO_TCP, TCP_FASTOPEN_CONNECT)
                 .unwrap(),
@@ -1112,11 +1119,32 @@ mod tests {
         .unwrap()
         .unwrap();
         let s_c4 = tokio::net::TcpSocket::new_v4().unwrap();
-        apply_dial(&s_c4, &custom_tcp4);
+        apply_dial(&s_c4, &custom_tcp4).unwrap();
         assert_eq!(
             crate::raw_sockopt::getsockopt_int(&s_c4, libc::IPPROTO_TCP, libc::TCP_NODELAY)
                 .unwrap(),
             1
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn missing_sockopt_interface_fails_closed() {
+        let missing = SockoptSettings {
+            interface: Some("nonexistent-iface-xray-test-999".to_owned()),
+            ..SockoptSettings::default()
+        };
+        let tcp_sock = tokio::net::TcpSocket::new_v4().unwrap();
+        assert!(apply_dial(&tcp_sock, &missing).is_err());
+
+        let udp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert!(apply_dial_udp(&udp_sock, &missing).is_err());
+
+        assert!(bind_udp("127.0.0.1:0".parse().unwrap(), Some(&missing)).is_err());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp_sock2 = tokio::net::TcpSocket::new_v4().unwrap();
+        assert!(connect(tcp_sock2, addr, Some(&missing)).await.is_err());
     }
 }

@@ -538,6 +538,7 @@ fn config(
             match settings.mode {
                 xray_config::XhttpMode::Auto => XhttpModeSelection::Auto,
                 xray_config::XhttpMode::PacketUp => XhttpModeSelection::PacketUp,
+                xray_config::XhttpMode::PacketDown => XhttpModeSelection::PacketDown,
                 xray_config::XhttpMode::StreamUp => XhttpModeSelection::StreamUp,
                 xray_config::XhttpMode::StreamOne => XhttpModeSelection::StreamOne,
             }
@@ -578,6 +579,8 @@ fn config(
         uplink_chunk_size: range(settings.uplink_chunk_size),
         no_grpc_header: settings.no_grpc_header,
         sc_max_each_post_bytes: range(settings.sc_max_each_post_bytes),
+        max_each_down_bytes: settings.sc_max_each_down_bytes.map(range),
+        down_window: settings.sc_down_window,
         sc_min_posts_interval_ms: range(settings.sc_min_posts_interval_ms),
         sc_max_buffered_posts: settings.sc_max_buffered_posts,
         sc_stream_up_server_secs: range(settings.sc_stream_up_server_secs),

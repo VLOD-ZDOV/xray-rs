@@ -155,7 +155,9 @@ where
         return Ok(());
     }
 
-    let traffic = stats::get().traffic(&ctx.tag, &user_email, user_level, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, &user_email, user_level, &decision.tag)
+        .with_access_close(decision.access_close.clone());
 
     match network {
         Network::Tcp => {

@@ -560,6 +560,7 @@ struct ParsedResponseHead {
 struct ServiceHeaders {
     retry_after: Option<Vec<u8>>,
     location: Option<Vec<u8>>,
+    x_xhttp_eof: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,6 +647,10 @@ impl<R> H1ResponseBody<R> {
     /// XDRIVE's storage clients follow as Go's `http.Client` does.
     pub(crate) fn location(&self) -> Option<&[u8]> {
         self.service.as_ref()?.location.as_deref()
+    }
+
+    pub(crate) fn is_xhttp_eof(&self) -> bool {
+        self.service.as_ref().is_some_and(|s| s.x_xhttp_eof)
     }
 
     pub fn is_complete(&self) -> bool {
@@ -1142,6 +1147,9 @@ fn collect_framing_header(
     }
     if name.eq_ignore_ascii_case(b"Location") && service.location.is_none() {
         service.location = Some(trim_ascii_whitespace(value).to_vec());
+    }
+    if name.eq_ignore_ascii_case(b"X-Xhttp-Eof") && trim_ascii_whitespace(value) == b"1" {
+        service.x_xhttp_eof = true;
     }
     if name.eq_ignore_ascii_case(b"Content-Length") {
         content_lengths.push(trim_ascii_whitespace(value).to_vec());

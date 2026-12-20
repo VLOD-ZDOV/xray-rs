@@ -322,16 +322,28 @@ impl Drop for OnlineGuard {
 pub struct Traffic {
     up: Vec<Arc<AtomicI64>>,
     down: Vec<Arc<AtomicI64>>,
+    access_close: Option<Arc<crate::log::AccessCloseGuard>>,
 }
 
 impl Traffic {
+    pub fn with_access_close(mut self, guard: Option<Arc<crate::log::AccessCloseGuard>>) -> Self {
+        self.access_close = guard;
+        self
+    }
+
     pub fn up(&self, bytes: usize) {
+        if let Some(guard) = &self.access_close {
+            guard.add_up(bytes);
+        }
         for c in &self.up {
             c.fetch_add(bytes as i64, Ordering::Relaxed);
         }
     }
 
     pub fn down(&self, bytes: usize) {
+        if let Some(guard) = &self.access_close {
+            guard.add_down(bytes);
+        }
         for c in &self.down {
             c.fetch_add(bytes as i64, Ordering::Relaxed);
         }

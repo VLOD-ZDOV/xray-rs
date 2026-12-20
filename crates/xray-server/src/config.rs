@@ -433,6 +433,8 @@ pub struct XhttpSettings {
     pub no_sse_header: bool,
     pub max_each_post: usize,
     pub max_buffered_posts: usize,
+    pub max_each_down_bytes: usize,
+    pub down_window: usize,
     pub response_headers: Vec<(HeaderName, HeaderValue)>,
     /// `serverMaxHeaderBytes`, Go's http.Server MaxHeaderBytes.
     pub max_header_bytes: usize,
@@ -1130,12 +1132,17 @@ fn parse_value(root: Value) -> Result<Config, String> {
         .get("dnsLog")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let access_bytes = section
+        .get("accessBytes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let log = log::Settings {
         level: str_field(section, "loglevel").to_owned(),
         access: str_field(section, "access").to_owned(),
         error: str_field(section, "error").to_owned(),
         mask_address: str_field(section, "maskAddress").to_owned(),
         dns_log,
+        access_bytes,
     };
     // The upstream parser is client-side and rejects server-only sections, so
     // it only sees `dns`.
@@ -3795,7 +3802,7 @@ fn parse_xhttp(x: &Value) -> Result<XhttpSettings, String> {
     }
     let mode = match str_field(x, "mode") {
         "" => "auto",
-        m @ ("auto" | "packet-up" | "stream-up" | "stream-one") => m,
+        m @ ("auto" | "packet-up" | "packet-down" | "stream-up" | "stream-one") => m,
         other => return Err(format!("unknown xhttp mode {other:?}")),
     };
     let padding = match parse_range(x.get("xPaddingBytes")) {
@@ -3880,9 +3887,11 @@ fn parse_xhttp(x: &Value) -> Result<XhttpSettings, String> {
         "auto",
         &["auto", "body", "cookie", "header"],
     )?;
-    if matches!(data_placement, Placement::Cookie | Placement::Header) && mode != "packet-up" {
+    if matches!(data_placement, Placement::Cookie | Placement::Header)
+        && !matches!(mode, "packet-up" | "packet-down")
+    {
         return Err(
-            "xhttpSettings.uplinkDataPlacement can be cookie or header only in packet-up mode"
+            "xhttpSettings.uplinkDataPlacement can be cookie or header only in packet-up or packet-down mode"
                 .into(),
         );
     }
@@ -3906,6 +3915,14 @@ fn parse_xhttp(x: &Value) -> Result<XhttpSettings, String> {
     let max_each_post = parse_range(x.get("scMaxEachPostBytes"))
         .filter(|r| r.1 > 0)
         .map_or(1_000_000, |r| r.1);
+    let max_each_down_bytes = parse_range(x.get("scMaxEachDownBytes"))
+        .filter(|r| r.1 > 0)
+        .map_or(12_288, |r| r.1.clamp(1024, 1_048_576));
+    let down_window = x
+        .get("scDownWindow")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .map_or(16, |n| n.clamp(1, 64) as usize);
     let max_buffered_posts = x
         .get("scMaxBufferedPosts")
         .and_then(Value::as_u64)
@@ -3947,6 +3964,8 @@ fn parse_xhttp(x: &Value) -> Result<XhttpSettings, String> {
             .unwrap_or(false),
         max_each_post,
         max_buffered_posts,
+        max_each_down_bytes,
+        down_window,
         response_headers,
         max_header_bytes: x
             .get("serverMaxHeaderBytes")

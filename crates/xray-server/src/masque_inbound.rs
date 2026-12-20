@@ -1049,7 +1049,7 @@ async fn handle_tcp(tcp: IncomingTcpStream, ctx: Arc<crate::vless::Context>, rou
     let decision = router.route(&query).await;
     // Xray's dispatcher logs a routed session as accepted, blackhole or not.
     let accepted = true;
-    log::access(
+    let access_close = log::access_tracked(
         tcp.src,
         "tcp",
         accepted,
@@ -1070,7 +1070,9 @@ async fn handle_tcp(tcp: IncomingTcpStream, ctx: Arc<crate::vless::Context>, rou
             return;
         }
     };
-    let traffic = stats::get().traffic(&ctx.tag, "", 0, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, "", 0, &decision.tag)
+        .with_access_close(access_close);
     let (mut client_r, mut client_w) = tokio::io::split(tcp.stream);
     let (mut target_r, mut target_w) = tokio::io::split(target_stream);
     let activity = Activity::new();
@@ -1102,7 +1104,7 @@ async fn handle_udp(udp: IncomingUdpSession, ctx: Arc<crate::vless::Context>, ro
     let decision = router.route(&query).await;
     // Xray's dispatcher logs a routed session as accepted, blackhole or not.
     let accepted = true;
-    log::access(
+    let access_close = log::access_tracked(
         udp.src,
         "udp",
         accepted,
@@ -1122,7 +1124,9 @@ async fn handle_udp(udp: IncomingUdpSession, ctx: Arc<crate::vless::Context>, ro
             return;
         }
     };
-    let traffic = stats::get().traffic(&ctx.tag, "", 0, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, "", 0, &decision.tag)
+        .with_access_close(access_close);
     let host = Host::Ip(udp.dst.ip());
     let port = udp.dst.port();
 

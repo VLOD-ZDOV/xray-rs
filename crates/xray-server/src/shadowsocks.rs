@@ -178,7 +178,9 @@ where
     ctx.sniffing.override_host(&early, &mut host);
 
     let mut outbound_stream = outbound::connect(&ctx.router, &decision, &host, port).await?;
-    let traffic = stats::get().traffic(&ctx.tag, email, level, &decision.tag);
+    let traffic = stats::get()
+        .traffic(&ctx.tag, email, level, &decision.tag)
+        .with_access_close(decision.access_close.clone());
     if !early.is_empty() {
         outbound_stream.write_all(&early).await?;
         traffic.up(early.len());
@@ -452,12 +454,14 @@ impl ShadowsocksUdpHandler {
             return Ok(());
         }
         let cone = ConeUdp::open(self.ctx.router.clone(), &decision).await?;
-        let traffic = stats::get().traffic(
-            &self.ctx.tag,
-            &init.user.email,
-            init.user.level,
-            &decision.tag,
-        );
+        let traffic = stats::get()
+            .traffic(
+                &self.ctx.tag,
+                &init.user.email,
+                init.user.level,
+                &decision.tag,
+            )
+            .with_access_close(decision.access_close.clone());
         let activity = Activity::new();
         if let Ok(target) = cone.target(&host, port).await {
             if let Err(e) = cone.send_to(&init.payload, target).await {
@@ -641,7 +645,9 @@ impl ShadowsocksUdpHandler {
             return Ok(());
         }
         let cone = ConeUdp::open(self.ctx.router.clone(), &decision).await?;
-        let traffic = stats::get().traffic(&self.ctx.tag, &user.email, user.level, &decision.tag);
+        let traffic = stats::get()
+            .traffic(&self.ctx.tag, &user.email, user.level, &decision.tag)
+            .with_access_close(decision.access_close.clone());
         let activity = Activity::new();
         if let Ok(target) = cone.target(&host, port).await {
             if let Err(e) = cone.send_to(&initial_payload, target).await {

@@ -1282,7 +1282,7 @@ pub fn default_final_rule_for_protocol(protocol: &str) -> DefaultFinalRule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Decision {
     pub tag: String,
     pub action: Action,
@@ -1290,7 +1290,19 @@ pub struct Decision {
     /// matches, derived from the originating inbound's protocol.
     pub default_final_rule: DefaultFinalRule,
     pub detour: Detour,
+    pub access_close: Option<Arc<crate::log::AccessCloseGuard>>,
 }
+
+impl PartialEq for Decision {
+    fn eq(&self, other: &Self) -> bool {
+        self.tag == other.tag
+            && self.action == other.action
+            && self.default_final_rule == other.default_final_rule
+            && self.detour == other.detour
+    }
+}
+
+impl Eq for Decision {}
 
 pub struct Query<'a> {
     pub inbound: &'a str,
@@ -2534,6 +2546,7 @@ impl Router {
             tag: "loopback".into(),
             action: Action::Block(BlockAction::Drop),
             detour: Detour::Default,
+            access_close: None,
         }
     }
 
@@ -2722,6 +2735,7 @@ impl Router {
                             tag: tag.to_owned(),
                             action: action.clone(),
                             detour: Detour::Rule,
+                            access_close: None,
                         };
                     }
                 }
@@ -2730,6 +2744,7 @@ impl Router {
                     tag: format!("balancer:{balancer_tag}"),
                     action: Action::Block(BlockAction::Drop),
                     detour: Detour::Rule,
+                    access_close: None,
                 }
             }
         }
@@ -2749,6 +2764,7 @@ impl Router {
             tag: tag.to_owned(),
             action,
             detour,
+            access_close: None,
         }
     }
 }
@@ -3195,47 +3211,105 @@ pub fn sniff(data: &[u8], network: Network) -> Option<&'static str> {
     }
 }
 
-/// Extracts the SNI (Server Name Indication) domain from a TLS ClientHello packet.
+/// Extracts the SNI (Server Name Indication) domain from a TLS ClientHello,
+/// including ClientHellos split across consecutive TLS handshake records.
 pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
-    if data.len() < 44 || data[0] != 0x16 || data.get(5) != Some(&0x01) {
+    if data.len() < 9 || data[0] != 0x16 || data[1] != 0x03 {
         return None;
     }
-    let session_id_len = *data.get(43)? as usize;
-    let mut pos = 44 + session_id_len;
-    if pos + 2 > data.len() {
+    const MAX_HANDSHAKE_BYTES: usize = 32767;
+    let first_len = usize::from(u16::from_be_bytes([data[3], data[4]]));
+    if first_len >= 4 && 5 + first_len <= data.len() {
+        let first_payload = &data[5..5 + first_len];
+        if first_payload[0] == 0x01 {
+            let hs_len = 4
+                + ((usize::from(first_payload[1]) << 16)
+                    | (usize::from(first_payload[2]) << 8)
+                    | usize::from(first_payload[3]));
+            if hs_len <= first_payload.len() {
+                return parse_client_hello_sni(&first_payload[..hs_len]);
+            }
+        }
+    }
+
+    let mut hs = Vec::new();
+    let mut offset = 0;
+    let mut target_len: Option<usize> = None;
+    while offset + 5 <= data.len() && hs.len() < MAX_HANDSHAKE_BYTES {
+        if data[offset] != 0x16 || data[offset + 1] != 0x03 {
+            break;
+        }
+        let rec_len = usize::from(u16::from_be_bytes([data[offset + 3], data[offset + 4]]));
+        offset += 5;
+        let avail = (data.len() - offset).min(rec_len);
+        let take = avail.min(MAX_HANDSHAKE_BYTES - hs.len());
+        hs.extend_from_slice(&data[offset..offset + take]);
+        offset += avail;
+        if avail < rec_len {
+            break;
+        }
+        if target_len.is_none() && hs.len() >= 4 {
+            if hs[0] != 0x01 {
+                return None;
+            }
+            let body_len =
+                (usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]);
+            let total = 4usize.saturating_add(body_len);
+            target_len = Some(total);
+        }
+        if let Some(len) = target_len {
+            if hs.len() >= len {
+                return parse_client_hello_sni(&hs[..len.min(hs.len())]);
+            }
+        }
+    }
+    if hs.len() >= 4 && hs[0] == 0x01 {
+        return parse_client_hello_sni(&hs);
+    }
+    None
+}
+
+fn parse_client_hello_sni(hs: &[u8]) -> Option<String> {
+    // 4-byte handshake header + 2-byte version + 32-byte random + 1-byte session_id_len
+    if hs.len() < 39 || hs[0] != 0x01 {
         return None;
     }
-    let cipher_suites_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    let session_id_len = usize::from(hs[38]);
+    let mut pos = 39 + session_id_len;
+    if pos + 2 > hs.len() {
+        return None;
+    }
+    let cipher_suites_len = usize::from(u16::from_be_bytes([hs[pos], hs[pos + 1]]));
     pos += 2 + cipher_suites_len;
-    if pos + 1 > data.len() {
+    if pos + 1 > hs.len() {
         return None;
     }
-    let compression_methods_len = *data.get(pos)? as usize;
+    let compression_methods_len = usize::from(hs[pos]);
     pos += 1 + compression_methods_len;
-    if pos + 2 > data.len() {
+    if pos + 2 > hs.len() {
         return None;
     }
-    let ext_total_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    let ext_total_len = usize::from(u16::from_be_bytes([hs[pos], hs[pos + 1]]));
     pos += 2;
-    let end = (pos + ext_total_len).min(data.len());
+    let end = pos.saturating_add(ext_total_len).min(hs.len());
     while pos + 4 <= end {
-        let ext_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
-        let ext_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        let ext_type = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
+        let ext_len = usize::from(u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]));
         pos += 4;
         if ext_type == 0 {
             if pos + 2 > end {
                 return None;
             }
-            let list_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+            let list_len = usize::from(u16::from_be_bytes([hs[pos], hs[pos + 1]]));
             let mut list_pos = pos + 2;
-            let list_end = (list_pos + list_len).min(end);
+            let list_end = list_pos.saturating_add(list_len).min(end);
             while list_pos + 3 <= list_end {
-                let name_type = data[list_pos];
+                let name_type = hs[list_pos];
                 let name_len =
-                    u16::from_be_bytes([data[list_pos + 1], data[list_pos + 2]]) as usize;
+                    usize::from(u16::from_be_bytes([hs[list_pos + 1], hs[list_pos + 2]]));
                 list_pos += 3;
                 if name_type == 0 && list_pos + name_len <= list_end {
-                    let name_bytes = &data[list_pos..list_pos + name_len];
+                    let name_bytes = &hs[list_pos..list_pos + name_len];
                     return std::str::from_utf8(name_bytes)
                         .ok()
                         .map(|s| s.to_ascii_lowercase());
@@ -3243,7 +3317,7 @@ pub fn sniff_tls_sni(data: &[u8]) -> Option<String> {
                 list_pos += name_len;
             }
         }
-        pos += ext_len;
+        pos = pos.saturating_add(ext_len);
     }
     None
 }
@@ -3419,6 +3493,7 @@ mod tests {
                 tag: "direct".into(),
                 action: Action::Direct(FreedomStrategy::AsIs.into()),
                 detour: Detour::Default,
+                access_close: None,
             }
         );
         let mut bt = query(None, Some("1.1.1.1"), 6881);
@@ -3472,6 +3547,7 @@ mod tests {
                 tag: "warp".into(),
                 action: Action::Block(BlockAction::Drop),
                 detour: Detour::Rule,
+                access_close: None,
             }
         );
         assert_eq!(
@@ -3760,6 +3836,7 @@ mod tests {
                 tag: "forbidden".into(),
                 action: Action::Block(BlockAction::Http403),
                 detour: Detour::Rule,
+                access_close: None,
             }
         );
 
@@ -3771,6 +3848,7 @@ mod tests {
                 tag: "forbidden".into(),
                 action: Action::Block(BlockAction::Http403),
                 detour: Detour::Rule,
+                access_close: None,
             }
         );
 
@@ -3782,6 +3860,7 @@ mod tests {
                 tag: "blocked".into(),
                 action: Action::Block(BlockAction::Drop),
                 detour: Detour::Rule,
+                access_close: None,
             }
         );
 
@@ -3793,6 +3872,7 @@ mod tests {
                 tag: "direct".into(),
                 action: Action::Direct(FreedomStrategy::AsIs.into()),
                 detour: Detour::Default,
+                access_close: None,
             }
         );
     }
@@ -3813,6 +3893,7 @@ mod tests {
                 tag: "v4only".into(),
                 action: Action::Direct(FreedomStrategy::UseIPv4.into()),
                 detour: Detour::Default,
+                access_close: None,
             }
         );
         assert!(Router::build(
@@ -3905,6 +3986,33 @@ mod tests {
         hello[6..9].copy_from_slice(&(rec_len as u32 - 4).to_be_bytes()[1..4]);
 
         assert_eq!(sniff_tls_sni(&hello), Some("test.domain.org".to_owned()));
+
+        // Split the same ClientHello handshake across 2, 3, and tiny 10-byte TLS records.
+        let hs_bytes = &hello[5..];
+        let wrap_records = |chunk_size: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            for chunk in hs_bytes.chunks(chunk_size) {
+                out.extend_from_slice(&[0x16, 0x03, 0x01]);
+                out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                out.extend_from_slice(chunk);
+            }
+            out
+        };
+        let two_records = wrap_records(hs_bytes.len().div_ceil(2));
+        let three_records = wrap_records(hs_bytes.len().div_ceil(3));
+        let tiny_records = wrap_records(10);
+        assert_eq!(
+            sniff_tls_sni(&two_records),
+            Some("test.domain.org".to_owned())
+        );
+        assert_eq!(
+            sniff_tls_sni(&three_records),
+            Some("test.domain.org".to_owned())
+        );
+        assert_eq!(
+            sniff_tls_sni(&tiny_records),
+            Some("test.domain.org".to_owned())
+        );
     }
 
     #[tokio::test]

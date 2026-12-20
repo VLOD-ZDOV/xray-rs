@@ -205,6 +205,14 @@ pub struct AmneziaConfig {
     pub h2: HeaderRange,
     pub h3: HeaderRange,
     pub h4: HeaderRange,
+    pub t1_min: u16,
+    pub t1_max: u16,
+    pub t2_min: u16,
+    pub t2_max: u16,
+    pub t3_min: u16,
+    pub t3_max: u16,
+    pub t4_min: u16,
+    pub t4_max: u16,
     pub cps_packets: [Option<Vec<CpsToken>>; 5],
 }
 
@@ -222,15 +230,31 @@ impl Default for AmneziaConfig {
             h2: HeaderRange::exact(2),
             h3: HeaderRange::exact(3),
             h4: HeaderRange::exact(4),
+            t1_min: 0,
+            t1_max: 0,
+            t2_min: 0,
+            t2_max: 0,
+            t3_min: 0,
+            t3_max: 0,
+            t4_min: 0,
+            t4_max: 0,
             cps_packets: [None, None, None, None, None],
         }
     }
 }
 
 impl AmneziaConfig {
-    /// Returns true if any junk/CPS/padding/header obfuscation is configured.
+    /// Returns true if any random trailing padding (`T1..T4`) is configured.
+    pub fn has_trailers(&self) -> bool {
+        self.t1_max > 0 || self.t2_max > 0 || self.t3_max > 0 || self.t4_max > 0
+    }
+
+    /// Returns true if any junk/CPS/padding/header/trailer obfuscation is configured.
     pub fn is_active(&self) -> bool {
-        self.jc > 0 || self.modifies_wire_headers() || self.cps_packets.iter().any(Option::is_some)
+        self.jc > 0
+            || self.modifies_wire_headers()
+            || self.has_trailers()
+            || self.cps_packets.iter().any(Option::is_some)
     }
 
     /// Returns true when wire message headers or sizes differ from standard WireGuard.
@@ -269,6 +293,24 @@ impl AmneziaConfig {
                 "AmneziaWG padding out of range (s1={}, s2={}, s3={}, s4={})",
                 self.s1, self.s2, self.s3, self.s4
             ));
+        }
+
+        for (name, min, max, cap) in [
+            ("t1", self.t1_min, self.t1_max, 1024u16),
+            ("t2", self.t2_min, self.t2_max, 1024u16),
+            ("t3", self.t3_min, self.t3_max, 1024u16),
+            ("t4", self.t4_min, self.t4_max, 256u16),
+        ] {
+            if min > max {
+                return Err(format!(
+                    "AmneziaWG trailer {name} min ({min}) > max ({max})"
+                ));
+            }
+            if max > cap {
+                return Err(format!(
+                    "AmneziaWG trailer {name} max ({max}) exceeds limit ({cap})"
+                ));
+            }
         }
 
         let headers = [self.h1, self.h2, self.h3, self.h4];
@@ -358,33 +400,55 @@ impl AmneziaConfig {
         out
     }
 
-    /// Obfuscates an outgoing WireGuard datagram if header/size obfuscation is enabled.
+    /// Obfuscates an outgoing WireGuard datagram if header/size/trailer obfuscation is enabled.
     ///
-    /// Returns `None` when [`Self::modifies_wire_headers`] is false (plain WG junk-only mode).
+    /// Returns `None` when neither [`Self::modifies_wire_headers`] nor [`Self::has_trailers`] is
+    /// true (plain WG junk-only mode), or when the packet type has no configured obfuscation.
     pub fn obfuscate_tx(&self, wg_pkt: &[u8]) -> Option<Vec<u8>> {
-        if !self.modifies_wire_headers() || wg_pkt.len() < 4 {
+        let mod_hdr = self.modifies_wire_headers();
+        if (!mod_hdr && !self.has_trailers()) || wg_pkt.len() < 4 {
             return None;
         }
-        let (pad, header_range) = match wg_pkt[0] {
-            1 => (usize::from(self.s1), self.h1),
-            2 => (usize::from(self.s2), self.h2),
-            3 => (usize::from(self.s3), self.h3),
-            4 => (usize::from(self.s4), self.h4),
+        let (pad, header_range, t_min, t_max) = match wg_pkt[0] {
+            1 => (usize::from(self.s1), self.h1, self.t1_min, self.t1_max),
+            2 => (usize::from(self.s2), self.h2, self.t2_min, self.t2_max),
+            3 => (usize::from(self.s3), self.h3, self.t3_min, self.t3_max),
+            4 => (usize::from(self.s4), self.h4, self.t4_min, self.t4_max),
             _ => return None,
         };
         let mut rng = rand::thread_rng();
-        let mut out = vec![0u8; pad + wg_pkt.len()];
+        let trailer_len = if t_max == 0 {
+            0usize
+        } else if t_min == t_max {
+            usize::from(t_min)
+        } else {
+            usize::from(rng.gen_range(t_min..=t_max))
+        };
+        if !mod_hdr && trailer_len == 0 {
+            return None;
+        }
+        let pad = if mod_hdr { pad } else { 0 };
+        let mut out = vec![0u8; pad + wg_pkt.len() + trailer_len];
         if pad > 0 {
             rng.fill(&mut out[..pad]);
         }
-        let header = header_range.sample(&mut rng).to_le_bytes();
-        out[pad..pad + 4].copy_from_slice(&header);
-        out[pad + 4..].copy_from_slice(&wg_pkt[4..]);
+        if mod_hdr {
+            let header = header_range.sample(&mut rng).to_le_bytes();
+            out[pad..pad + 4].copy_from_slice(&header);
+            out[pad + 4..pad + wg_pkt.len()].copy_from_slice(&wg_pkt[4..]);
+        } else {
+            out[..wg_pkt.len()].copy_from_slice(wg_pkt);
+        }
+        if trailer_len > 0 {
+            rng.fill(&mut out[pad + wg_pkt.len()..]);
+        }
         Some(out)
     }
 
     /// Deobfuscates an incoming WireGuard datagram in place.
     ///
+    /// When [`Self::modifies_wire_headers`] is false (including one-way trailer mode against
+    /// standard WireGuard / Cloudflare WARP), incoming packets pass through unmodified.
     /// Returns `Some(new_len)` for recognized packets, or `None` if the datagram does
     /// not match any configured `(len, H_k)` rule (so decoy/junk packets are discarded).
     pub fn deobfuscate_rx(&self, buf: &mut [u8], len: usize) -> Option<usize> {
@@ -401,33 +465,39 @@ impl AmneziaConfig {
             Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
         };
 
-        let (wg_type, pad) = if len == usize::from(self.s1) + WG_INIT_LEN
-            && read_hdr(usize::from(self.s1)).is_some_and(|h| self.h1.contains(h))
-        {
-            (1u8, usize::from(self.s1))
-        } else if len == usize::from(self.s2) + WG_RESP_LEN
-            && read_hdr(usize::from(self.s2)).is_some_and(|h| self.h2.contains(h))
-        {
-            (2u8, usize::from(self.s2))
-        } else if len == usize::from(self.s3) + WG_COOKIE_LEN
-            && read_hdr(usize::from(self.s3)).is_some_and(|h| self.h3.contains(h))
-        {
-            (3u8, usize::from(self.s3))
-        } else if len >= usize::from(self.s4) + WG_DATA_MIN_LEN
-            && read_hdr(usize::from(self.s4)).is_some_and(|h| self.h4.contains(h))
-        {
-            (4u8, usize::from(self.s4))
-        } else {
-            return None;
+        let in_trailer_range = |actual: usize, base: usize, pad: u16, t_min: u16, t_max: u16| {
+            let min = usize::from(pad) + base + usize::from(t_min);
+            let max = usize::from(pad) + base + usize::from(t_max);
+            actual >= min && actual <= max
         };
 
-        let new_len = len - pad;
+        let (wg_type, pad, out_len) =
+            if in_trailer_range(len, WG_INIT_LEN, self.s1, self.t1_min, self.t1_max)
+                && read_hdr(usize::from(self.s1)).is_some_and(|h| self.h1.contains(h))
+            {
+                (1u8, usize::from(self.s1), WG_INIT_LEN)
+            } else if in_trailer_range(len, WG_RESP_LEN, self.s2, self.t2_min, self.t2_max)
+                && read_hdr(usize::from(self.s2)).is_some_and(|h| self.h2.contains(h))
+            {
+                (2u8, usize::from(self.s2), WG_RESP_LEN)
+            } else if in_trailer_range(len, WG_COOKIE_LEN, self.s3, self.t3_min, self.t3_max)
+                && read_hdr(usize::from(self.s3)).is_some_and(|h| self.h3.contains(h))
+            {
+                (3u8, usize::from(self.s3), WG_COOKIE_LEN)
+            } else if len >= usize::from(self.s4) + WG_DATA_MIN_LEN
+                && read_hdr(usize::from(self.s4)).is_some_and(|h| self.h4.contains(h))
+            {
+                (4u8, usize::from(self.s4), len - usize::from(self.s4))
+            } else {
+                return None;
+            };
+
         if pad > 0 {
-            buf.copy_within(pad..len, 0);
+            buf.copy_within(pad..pad + out_len, 0);
         }
         buf[0] = wg_type;
         buf[1..4].fill(0);
-        Some(new_len)
+        Some(out_len)
     }
 }
 
@@ -455,6 +525,7 @@ mod tests {
                 None,
                 None,
             ],
+            ..AmneziaConfig::default()
         }
     }
 
@@ -536,5 +607,64 @@ mod tests {
         let mut cfg = sample_awg2();
         cfg.h2 = HeaderRange::parse("1500-2500").unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn one_way_warp_handshake_trailer_preserves_plain_wg_rx() {
+        let cfg = AmneziaConfig {
+            t1_min: 16,
+            t1_max: 64,
+            ..AmneziaConfig::default()
+        };
+        cfg.validate().unwrap();
+        assert!(cfg.has_trailers());
+        assert!(cfg.is_active());
+        assert!(!cfg.modifies_wire_headers());
+
+        let mut init = vec![0x55u8; WG_INIT_LEN];
+        init[0] = 1;
+        init[1..4].fill(0);
+        let wire = cfg.obfuscate_tx(&init).unwrap();
+        assert!((WG_INIT_LEN + 16..=WG_INIT_LEN + 64).contains(&wire.len()));
+        assert_eq!(&wire[..WG_INIT_LEN], &init[..]);
+
+        // Transport data packet is untouched in handshake-trailer-only mode.
+        let mut data = vec![0x11u8; 64];
+        data[0] = 4;
+        data[1..4].fill(0);
+        assert!(cfg.obfuscate_tx(&data).is_none());
+
+        // Plain WireGuard handshake response passes through untouched.
+        let mut resp = vec![0x77u8; WG_RESP_LEN];
+        resp[0] = 2;
+        resp[1..4].fill(0);
+        assert_eq!(
+            cfg.deobfuscate_rx(&mut resp, WG_RESP_LEN),
+            Some(WG_RESP_LEN)
+        );
+    }
+
+    #[test]
+    fn awg2_with_trailers_round_trips_handshake_packets() {
+        let mut cfg = sample_awg2();
+        cfg.t1_min = 10;
+        cfg.t1_max = 30;
+        cfg.t2_min = 8;
+        cfg.t2_max = 8;
+        cfg.validate().unwrap();
+
+        let mut init = vec![0x33u8; WG_INIT_LEN];
+        init[0] = 1;
+        init[1..4].fill(0);
+        let wire = cfg.obfuscate_tx(&init).unwrap();
+        assert!(
+            (usize::from(cfg.s1) + WG_INIT_LEN + 10..=usize::from(cfg.s1) + WG_INIT_LEN + 30)
+                .contains(&wire.len())
+        );
+
+        let mut rx = vec![0u8; 2048];
+        rx[..wire.len()].copy_from_slice(&wire);
+        assert_eq!(cfg.deobfuscate_rx(&mut rx, wire.len()), Some(WG_INIT_LEN));
+        assert_eq!(&rx[..WG_INIT_LEN], &init[..]);
     }
 }

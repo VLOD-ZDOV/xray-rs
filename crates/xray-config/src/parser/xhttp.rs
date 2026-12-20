@@ -67,6 +67,7 @@ impl Parser<'_> {
             match self.nullable_string_at(settings, "mode", format!("{settings_path}.mode"))? {
                 "" | "auto" => XhttpMode::Auto,
                 "packet-up" => XhttpMode::PacketUp,
+                "packet-down" => XhttpMode::PacketDown,
                 "stream-up" => XhttpMode::StreamUp,
                 "stream-one" => XhttpMode::StreamOne,
                 mode => {
@@ -249,13 +250,17 @@ impl Parser<'_> {
         {
             "" | "auto" => XhttpUplinkDataPlacement::Auto,
             "body" => XhttpUplinkDataPlacement::Body,
-            "cookie" if mode == XhttpMode::PacketUp => XhttpUplinkDataPlacement::Cookie,
-            "header" if mode == XhttpMode::PacketUp => XhttpUplinkDataPlacement::Header,
+            "cookie" if matches!(mode, XhttpMode::PacketUp | XhttpMode::PacketDown) => {
+                XhttpUplinkDataPlacement::Cookie
+            }
+            "header" if matches!(mode, XhttpMode::PacketUp | XhttpMode::PacketDown) => {
+                XhttpUplinkDataPlacement::Header
+            }
             placement @ ("cookie" | "header") => {
                 self.error(
                     format!("{settings_path}.uplinkDataPlacement"),
                     format!(
-                        "uplinkDataPlacement `{placement}` is only supported in packet-up mode"
+                        "uplinkDataPlacement `{placement}` is only supported in packet-up or packet-down mode"
                     ),
                 );
                 return None;
@@ -285,10 +290,12 @@ impl Parser<'_> {
             return None;
         }
         let uplink_http_method = uplink_http_method.to_ascii_uppercase();
-        if uplink_http_method == "GET" && mode != XhttpMode::PacketUp {
+        if uplink_http_method == "GET"
+            && !matches!(mode, XhttpMode::PacketUp | XhttpMode::PacketDown)
+        {
             self.error(
                 format!("{settings_path}.uplinkHTTPMethod"),
-                "uplinkHTTPMethod can be GET only in packet-up mode",
+                "uplinkHTTPMethod can be GET only in packet-up or packet-down mode",
             );
         }
 
@@ -424,6 +431,31 @@ impl Parser<'_> {
                 "scMaxEachPostBytes",
                 &settings_path,
             )?,
+            sc_max_each_down_bytes: if settings
+                .get("scMaxEachDownBytes")
+                .is_some_and(|v| !v.is_null())
+            {
+                let range = self.xhttp_range_at(settings, "scMaxEachDownBytes", &settings_path)?;
+                let (lo, hi) = (range.from.min(range.to), range.from.max(range.to));
+                if hi > 0 {
+                    Some(XhttpRange {
+                        from: lo.clamp(1024, 1_048_576),
+                        to: hi.clamp(1024, 1_048_576),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
+            sc_down_window: self
+                .xhttp_nullable_i64_at(
+                    settings,
+                    "scDownWindow",
+                    format!("{settings_path}.scDownWindow"),
+                )
+                .filter(|v| *v > 0)
+                .map(|v| v.clamp(1, 64) as u32),
             sc_min_posts_interval_ms: self.xhttp_range_at(
                 settings,
                 "scMinPostsIntervalMs",
@@ -527,12 +559,18 @@ impl Parser<'_> {
             "sessionIDLength",
             "uplinkChunkSize",
             "scMaxEachPostBytes",
+            "scMaxEachDownBytes",
             "scMinPostsIntervalMs",
             "scStreamUpServerSecs",
         ] {
             let _ = self.xhttp_range_at(settings, key, settings_path);
         }
         let _ = self.parse_transport_headers(settings, settings_path);
+        let _ = self.xhttp_nullable_i64_at(
+            settings,
+            "scDownWindow",
+            format!("{settings_path}.scDownWindow"),
+        );
         let _ = self.xhttp_nullable_i64_at(
             settings,
             "scMaxBufferedPosts",

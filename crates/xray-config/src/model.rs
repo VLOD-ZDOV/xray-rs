@@ -2546,6 +2546,7 @@ pub enum XhttpMode {
     #[default]
     Auto,
     PacketUp,
+    PacketDown,
     StreamUp,
     StreamOne,
 }
@@ -2660,6 +2661,8 @@ pub struct XhttpSettings {
     pub no_grpc_header: bool,
     pub no_sse_header: bool,
     pub sc_max_each_post_bytes: XhttpRange,
+    pub sc_max_each_down_bytes: Option<XhttpRange>,
+    pub sc_down_window: Option<u32>,
     pub sc_min_posts_interval_ms: XhttpRange,
     pub sc_max_buffered_posts: i64,
     pub sc_stream_up_server_secs: XhttpRange,
@@ -2695,6 +2698,8 @@ impl Default for XhttpSettings {
             no_grpc_header: false,
             no_sse_header: false,
             sc_max_each_post_bytes: XhttpRange::default(),
+            sc_max_each_down_bytes: None,
+            sc_down_window: None,
             sc_min_posts_interval_ms: XhttpRange::default(),
             sc_max_buffered_posts: 0,
             sc_stream_up_server_secs: XhttpRange::default(),

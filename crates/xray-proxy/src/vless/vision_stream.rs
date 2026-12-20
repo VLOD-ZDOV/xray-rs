@@ -143,6 +143,10 @@ pub struct VisionStream<S> {
     is_tls: bool,
     cipher: u16,
     remaining_server_hello: i32,
+    app_data_header_buf: [u8; HEADER_LEN],
+    app_data_header_len: u8,
+    app_data_remaining: usize,
+    in_app_data_record: bool,
 }
 
 impl<S> VisionStream<S> {
@@ -169,6 +173,10 @@ impl<S> VisionStream<S> {
             is_tls: false,
             cipher: 0,
             remaining_server_hello: -1,
+            app_data_header_buf: [0; HEADER_LEN],
+            app_data_header_len: 0,
+            app_data_remaining: 0,
+            in_app_data_record: false,
         }
     }
 
@@ -296,6 +304,69 @@ impl<S> VisionStream<S> {
                 self.packets_to_filter = 0;
             }
         }
+    }
+
+    fn track_tls_application_data(&mut self, input: &[u8]) -> bool {
+        if input.is_empty() {
+            return false;
+        }
+        let mut offset = 0;
+        let mut saw_app_data = self.in_app_data_record;
+        while offset < input.len() {
+            if self.app_data_remaining > 0 {
+                let take = cmp::min(self.app_data_remaining, input.len() - offset);
+                self.app_data_remaining -= take;
+                offset += take;
+                saw_app_data = true;
+                if self.app_data_remaining == 0 {
+                    self.in_app_data_record = false;
+                }
+                continue;
+            }
+
+            let need = HEADER_LEN - usize::from(self.app_data_header_len);
+            let take = cmp::min(need, input.len() - offset);
+            let start = usize::from(self.app_data_header_len);
+            self.app_data_header_buf[start..start + take]
+                .copy_from_slice(&input[offset..offset + take]);
+            self.app_data_header_len += take as u8;
+            offset += take;
+
+            if usize::from(self.app_data_header_len) < HEADER_LEN {
+                // Only stay in tracking state if the partial prefix can still match AppData.
+                let prefix_len = cmp::min(
+                    usize::from(self.app_data_header_len),
+                    TLS_APPLICATION_DATA_START.len(),
+                );
+                if self.app_data_header_buf[..prefix_len]
+                    != TLS_APPLICATION_DATA_START[..prefix_len]
+                {
+                    self.app_data_header_len = 0;
+                    self.in_app_data_record = false;
+                    return false;
+                }
+                self.in_app_data_record = true;
+                return false;
+            }
+
+            if self.app_data_header_buf[..TLS_APPLICATION_DATA_START.len()]
+                != TLS_APPLICATION_DATA_START
+            {
+                self.app_data_header_len = 0;
+                self.in_app_data_record = false;
+                return false;
+            }
+
+            let record_len =
+                u16::from_be_bytes([self.app_data_header_buf[3], self.app_data_header_buf[4]])
+                    as usize;
+            self.app_data_header_len = 0;
+            self.app_data_remaining = record_len;
+            self.in_app_data_record = record_len > 0;
+            saw_app_data = true;
+        }
+
+        saw_app_data && self.app_data_header_len == 0 && self.app_data_remaining == 0
     }
 }
 
@@ -476,7 +547,7 @@ where
         let accepted_len = cmp::min(input.len(), MAX_CONTENT_LEN);
         let input = &input[..accepted_len];
         this.filter_tls_packet(input);
-        if this.is_tls && is_complete_tls_application_data_records(input) {
+        if this.is_tls && this.track_tls_application_data(input) {
             if this.enable_xtls {
                 this.queue_padded_write(input, VisionCommand::Direct, true)?;
                 this.pending_direct_write_mode = true;
@@ -522,27 +593,6 @@ where
 
 fn vision_to_io(error: VisionError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
-}
-
-fn is_complete_tls_application_data_records(input: &[u8]) -> bool {
-    let mut offset = 0;
-    while offset < input.len() {
-        if input.len() - offset < HEADER_LEN {
-            return false;
-        }
-        if input[offset..offset + TLS_APPLICATION_DATA_START.len()] != TLS_APPLICATION_DATA_START {
-            return false;
-        }
-
-        let record_len = u16::from_be_bytes([input[offset + 3], input[offset + 4]]) as usize;
-        offset += HEADER_LEN;
-        if input.len() - offset < record_len {
-            return false;
-        }
-        offset += record_len;
-    }
-
-    !input.is_empty()
 }
 
 #[cfg(test)]
@@ -614,5 +664,74 @@ mod tests {
         assert_eq!(&output, b"paddedraw");
         // A cursor is no socket, and says so as any carrier does by default.
         assert!(matches!(stream.raw_read(), RawRead::Never));
+    }
+
+    fn make_app_data_record(payload_len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_LEN + payload_len);
+        out.extend_from_slice(&TLS_APPLICATION_DATA_START);
+        out.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        out.resize(HEADER_LEN + payload_len, 0x42);
+        out
+    }
+
+    #[tokio::test]
+    async fn vision_switches_on_single_complete_app_data_record() {
+        use tokio::io::AsyncWriteExt;
+
+        let (client, _server) = tokio::io::duplex(64 * 1024);
+        let mut stream = VisionStream::new(client, USER_ID, [0, 0, 0, 0]);
+        stream.is_tls = true;
+        stream.is_tls12_or_above = true;
+        stream.enable_xtls = true;
+
+        let rec = make_app_data_record(1024);
+        stream.write_all(&rec).await.unwrap();
+        assert!(stream.direct_write_mode);
+    }
+
+    #[tokio::test]
+    async fn vision_switches_when_back_to_back_app_data_records_split_across_batches() {
+        use tokio::io::AsyncWriteExt;
+
+        let (client, _server) = tokio::io::duplex(128 * 1024);
+        let mut stream = VisionStream::new(client, USER_ID, [0, 0, 0, 0]);
+        stream.is_tls = true;
+        stream.is_tls12_or_above = true;
+        stream.enable_xtls = true;
+
+        let mut wire = make_app_data_record(16 * 1024);
+        wire.extend_from_slice(&make_app_data_record(16 * 1024));
+
+        // 8 KiB chunks cut right across both 16 KiB+5 records.
+        let b1 = &wire[..8192];
+        let b2 = &wire[8192..24576];
+        let b3 = &wire[24576..];
+
+        stream.write_all(b1).await.unwrap();
+        assert!(!stream.direct_write_mode);
+        stream.write_all(b2).await.unwrap();
+        assert!(!stream.direct_write_mode);
+        stream.write_all(b3).await.unwrap();
+        assert!(stream.direct_write_mode);
+    }
+
+    #[tokio::test]
+    async fn vision_switches_when_app_data_header_splits_across_batches() {
+        use tokio::io::AsyncWriteExt;
+
+        let (client, _server) = tokio::io::duplex(64 * 1024);
+        let mut stream = VisionStream::new(client, USER_ID, [0, 0, 0, 0]);
+        stream.is_tls = true;
+        stream.is_tls12_or_above = true;
+        stream.enable_xtls = false;
+
+        let rec = make_app_data_record(100);
+        stream.write_all(&rec[..2]).await.unwrap();
+        assert!(stream.padding_write_mode);
+        stream.write_all(&rec[2..50]).await.unwrap();
+        assert!(stream.padding_write_mode);
+        stream.write_all(&rec[50..]).await.unwrap();
+        assert!(!stream.padding_write_mode);
+        assert!(!stream.direct_write_mode);
     }
 }

@@ -458,17 +458,8 @@ enum InboundHandler {
         httpupgrade::HttpUpgradeSettings,
         Vec<String>,
     ),
-    Socks(
-        Arc<vless::Context>,
-        xray_proxy::inbound::SocksInboundAuth,
-        bool,
-        u32,
-    ),
-    Http(
-        Arc<vless::Context>,
-        xray_proxy::inbound::SocksInboundAuth,
-        u32,
-    ),
+    Socks(Arc<vless::Context>, bool, u32),
+    Http(Arc<vless::Context>, u32),
     Shadowsocks(Arc<vless::Context>),
     Dokodemo(Arc<vless::Context>, Arc<config::DokodemoSettings>),
     VlessXhttp(Arc<xhttp::Handler>),
@@ -588,16 +579,11 @@ pub(crate) fn select_inbound_handler(
             InboundHandler::VmessHttpUpgrade(ctx, settings, trusted_xff.to_vec()),
         ),
         (InboundProtocol::Socks, InboundTransport::Tcp | InboundTransport::Kcp(_)) => {
-            Ok(InboundHandler::Socks(
-                ctx,
-                inbound.socks_auth.clone(),
-                inbound.udp,
-                inbound.user_level,
-            ))
+            Ok(InboundHandler::Socks(ctx, inbound.udp, inbound.user_level))
         }
-        (InboundProtocol::Http, InboundTransport::Tcp | InboundTransport::Kcp(_)) => Ok(
-            InboundHandler::Http(ctx, inbound.socks_auth.clone(), inbound.user_level),
-        ),
+        (InboundProtocol::Http, InboundTransport::Tcp | InboundTransport::Kcp(_)) => {
+            Ok(InboundHandler::Http(ctx, inbound.user_level))
+        }
         (InboundProtocol::Shadowsocks, InboundTransport::Tcp | InboundTransport::Kcp(_)) => {
             Ok(InboundHandler::Shadowsocks(ctx))
         }
@@ -682,6 +668,7 @@ pub(crate) async fn start_inbound(
         ss_method: RwLock::new(inbound.shadowsocks_top_method.clone()),
         ss_password: RwLock::new(inbound.shadowsocks_top_password.clone()),
         hysteria_users: RwLock::new(inbound.hysteria_users.clone()),
+        socks_auth: RwLock::new(Arc::new(inbound.socks_auth.clone())),
         router: router.clone(),
         sniffing: inbound.sniffing.clone(),
         fallback_index: crate::fallback::FallbackIndex::new(inbound.fallbacks.clone()),
@@ -1842,14 +1829,16 @@ async fn dispatch(
                 }
             }
         }),
-        InboundHandler::Socks(ctx, auth, udp, level) => Box::pin(async move {
+        InboundHandler::Socks(ctx, udp, level) => Box::pin(async move {
+            let auth = ctx.socks_auth();
             if let Err(e) =
                 inbound_proxy::serve_socks(stream, &auth, udp, &ctx, peer, local, level).await
             {
                 crate::log::info!("socks from {} rejected: {e}", log::mask(peer));
             }
         }),
-        InboundHandler::Http(ctx, auth, level) => Box::pin(async move {
+        InboundHandler::Http(ctx, level) => Box::pin(async move {
+            let auth = ctx.socks_auth();
             if let Err(e) = inbound_proxy::serve_http(stream, &auth, &ctx, peer, level).await {
                 crate::log::info!("http from {} rejected: {e}", log::mask(peer));
             }

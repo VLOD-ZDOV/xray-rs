@@ -17,12 +17,13 @@ use crate::api::{
     GetStatsOnlineIpListResponse, GetStatsRequest, GetStatsResponse, GetUsersStatsRequest,
     GetUsersStatsResponse, HysteriaAccount, IpRuleProto, ListInboundsRequest, ListInboundsResponse,
     ListOutboundsRequest, ListOutboundsResponse, ListRuleRequest, ListRuleResponse,
-    OverrideBalancerTargetRequest, OverrideBalancerTargetResponse, ProtocolUser, QueryStatsRequest,
-    QueryStatsResponse, RemoveInboundRequest, RemoveInboundResponse, RemoveOutboundRequest,
-    RemoveOutboundResponse, RemoveRuleRequest, RemoveRuleResponse, RemoveUserOperation,
-    RestartLoggerRequest, RestartLoggerResponse, RouterConfigProto, RoutingRuleProto,
-    Shadowsocks2022Account, ShadowsocksAccount, SysStatsResponse, TrojanAccount, TypedMessage,
-    VlessAccount, VmessAccount,
+    OverrideBalancerTargetRequest, OverrideBalancerTargetResponse, ProbeOutboundsRequest,
+    ProbeOutboundsResponse, ProtocolUser, QueryStatsRequest, QueryStatsResponse,
+    RemoveInboundRequest, RemoveInboundResponse, RemoveOutboundRequest, RemoveOutboundResponse,
+    RemoveRuleRequest, RemoveRuleResponse, RemoveUserOperation, RestartLoggerRequest,
+    RestartLoggerResponse, RouterConfigProto, RoutingRuleProto, Shadowsocks2022Account,
+    ShadowsocksAccount, SysStatsResponse, TrojanAccount, TypedMessage,
+    UpdateSubjectSelectorRequest, UpdateSubjectSelectorResponse, VlessAccount, VmessAccount,
 };
 use crate::program_name;
 
@@ -65,6 +66,10 @@ pub fn print_help(sub: Option<&str>) {
             outln!("  bi                    Retrieve balancer info ([balancer]...)");
             outln!(
                 "  bo                    Override balancer target (-b <balancer> <target> | -r)"
+            );
+            outln!("  probeobs              Trigger immediate observatory probe (<tag>...)");
+            outln!(
+                "  obssel                Update observatory subjectSelector ([-probe] <prefix>...)"
             );
         }
     }
@@ -727,6 +732,58 @@ async fn execute(sub: &str, args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("failed to perform RemoveRule: {e}"))?;
                 print_json(&json!({}));
             }
+        }
+        "probeobs" => {
+            let ParsedArgs {
+                shared, positional, ..
+            } = parse_args(args, &[], &[])?;
+            if positional.is_empty() {
+                return Err("usage: xray api probeobs [--server=...] <tag>...".into());
+            }
+            let resp: ProbeOutboundsResponse = grpc_unary(
+                &shared.server,
+                "/xray.core.app.observatory.command.ObservatoryService/ProbeOutbounds",
+                &ProbeOutboundsRequest { tags: positional },
+                Duration::from_secs(shared.timeout_secs),
+            )
+            .await
+            .map_err(|e| format!("failed to probe outbounds: {e}"))?;
+            let list: Vec<Value> = resp
+                .status
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "outbound_tag": s.outbound_tag,
+                        "alive": s.alive,
+                        "delay": s.delay,
+                        "last_error_reason": s.last_error_reason,
+                        "last_try_time": s.last_try_time,
+                        "last_seen_time": s.last_seen_time,
+                    })
+                })
+                .collect();
+            print_json(&json!({ "status": list }));
+        }
+        "obssel" => {
+            let ParsedArgs {
+                shared,
+                bools,
+                positional,
+                ..
+            } = parse_args(args, &[], &["probe"])?;
+            let probe_now = get_bool(&bools, "probe");
+            let _: UpdateSubjectSelectorResponse = grpc_unary(
+                &shared.server,
+                "/xray.core.app.observatory.command.ObservatoryService/UpdateSubjectSelector",
+                &UpdateSubjectSelectorRequest {
+                    subject_selector: positional,
+                    probe_now,
+                },
+                Duration::from_secs(shared.timeout_secs),
+            )
+            .await
+            .map_err(|e| format!("failed to update subjectSelector: {e}"))?;
+            print_json(&json!({}));
         }
         "bi" => {
             let ParsedArgs {

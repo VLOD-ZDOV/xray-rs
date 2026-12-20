@@ -9897,6 +9897,8 @@ mod tests {
                 from: 1_001,
                 to: 1_002,
             },
+            sc_max_each_down_bytes: None,
+            sc_down_window: None,
             sc_min_posts_interval_ms: xray_config::XhttpRange { from: 31, to: 32 },
             sc_max_buffered_posts: 37,
             sc_stream_up_server_secs: xray_config::XhttpRange { from: 41, to: 42 },
