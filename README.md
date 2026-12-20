@@ -70,7 +70,7 @@ min and max.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/server-memory-dark.svg">
-  <img alt="Server memory (RSS), lower is better. Idle: xray-rs 8.55 MiB, Xray-core 42.2 MiB. 100 open flows: 15.7 and 51.0. 1000 open flows: 60.2 and 125." src="assets/server-memory-light.svg">
+  <img alt="Server memory (RssAnon), lower is better. Idle: xray-rs 2.29 MiB, Xray-core 12.7 MiB. 100 open flows: 5.71 and 21.7. 1000 open flows: 29.7 and 90.1." src="assets/server-memory-light.svg">
 </picture>
 
 Many open connections, each its own TCP+TLS connection (VLESS over raw TCP).
@@ -96,13 +96,37 @@ Peer-to-peer loopback suite comparing `xray-server` and `Xray-core` across 512 M
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/p2p-cpu-dark.svg">
-  <img alt="P2P CPU time in seconds, lower is better. VLESS TCP: xray-rs 0.08, Xray-core 0.09. VLESS+TLS: 0.24 vs 0.29. VLESS+PQ: 0.33 vs 0.32. 16 streams: 0.09 vs 0.10. 1k users: 0.09 vs 0.23. P2P pair combined: 0.14 vs 0.16." src="assets/p2p-cpu-light.svg">
+  <img alt="P2P CPU time in seconds, lower is better. VLESS TCP: xray-rs 0.07, Xray-core 0.07. VLESS+TLS: 0.15 vs 0.21. VLESS+PQ: 0.19 vs 0.22. 16 streams: 0.12 vs 0.11. 1k users: 0.10 vs 0.24. P2P pair combined: 0.16 vs 0.14." src="assets/p2p-cpu-light.svg">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/p2p-memory-dark.svg">
-  <img alt="P2P peak memory VmHWM in MiB, lower is better. VLESS TCP: xray-rs 23.8, Xray-core 41.1. VLESS+TLS: 28.2 vs 43.8. VLESS+PQ: 27.6 vs 39.4. 16 streams: 25.7 vs 43.0. 1k users: 29.3 vs 45.6. P2P pair combined: 46.7 vs 80.5." src="assets/p2p-memory-light.svg">
+  <img alt="P2P peak memory VmHWM in MiB, lower is better. VLESS TCP: xray-rs 12.8, Xray-core 38.2. VLESS+TLS: 15.5 vs 41.9. VLESS+PQ: 14.8 vs 39.4. 16 streams: 13.7 vs 40.6. 1k users: 15.0 vs 45.3. P2P pair combined: 24.3 vs 78.6." src="assets/p2p-memory-light.svg">
 </picture>
+
+### Memory optimization (before vs after)
+
+Server process A/B comparison on Linux loopback without extra environment variables (`v26.11.9.17` vs `v26.11.9.18`).
+
+| Scenario | RSS (MiB) | Anon (MiB) | Post-close Anon (MiB) |
+|---|---:|---:|---:|
+| Idle (2 cores) | `18.1 -> 10.7` (`-40.7%`) | `8.8 -> 1.3` (`-85.4%`) | n/a |
+| Idle (32 cores) | `20.5 -> 11.6` (`-43.4%`) | `11.1 -> 2.2` (`-79.9%`) | n/a |
+| 500 VLESS TCP flows | `41.3 -> 18.7` (`-54.8%`) | `31.3 -> 8.4` (`-73.1%`) | `33.4 -> 8.8` (`-73.8%`) |
+| 500 VLESS TLS flows | `58.6 -> 33.6` (`-42.8%`) | `46.0 -> 20.7` (`-55.0%`) | `48.1 -> 21.3` (`-55.7%`) |
+| 200 VLESS TLS+Vision flows | `45.0 -> 22.6` (`-49.9%`) | `31.9 -> 9.1` (`-71.6%`) | `31.9 -> 9.1` (`-71.6%`) |
+| 200 VLESS REALITY+Vision flows | `45.7 -> 21.3` (`-53.4%`) | `31.9 -> 7.2` (`-77.4%`) | `31.9 -> 7.2` (`-77.4%`) |
+| 200 VLESS UDP flows | `61.3 -> 16.1` (`-73.7%`) | `51.3 -> 5.8` (`-88.7%`) | `54.6 -> 7.0` (`-87.2%`) |
+
+Client vs Server RAM in the symmetric P2P 512 MiB transfer (median of 3 runs):
+
+| Process | `xray-rs` VmHWM | `Xray-core` VmHWM | VmHWM diff | `xray-rs` RssAnon | `Xray-core` RssAnon | RssAnon diff |
+|---|---:|---:|---:|---:|---:|---:|
+| Client | `11.8 MiB` | `40.2 MiB` | `-70.5%` | `2.41 MiB` | `15.0 MiB` | `-84.0%` |
+| Server | `12.4 MiB` | `38.4 MiB` | `-67.7%` | `2.41 MiB` | `13.1 MiB` | `-81.6%` |
+| Combined (Client + Server) | `24.3 MiB` | `78.6 MiB` | `-69.0%` | `4.82 MiB` | `28.1 MiB` | `-82.9%` |
+
+Combined P2P peak memory dropped from `46.7 MiB` to `24.3 MiB` (`-47.9%`) compared to the previous `xray-rs` release. Interleaved 1 GiB throughput and CPU checks showed no regression (`-3.3%` to `-3.6%` CPU on Vision TLS and REALITY).
 
 ## Not supported yet
 
