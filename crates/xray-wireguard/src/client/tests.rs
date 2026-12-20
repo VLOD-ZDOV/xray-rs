@@ -166,6 +166,7 @@ async fn idle_carrier_receive_follows_rebind_and_releases_old_sockets() {
                 amnezia: None,
                 cps_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 listen_addr: None,
+                outgoing: Arc::default(),
             };
             let (send, mut receive) = factory
                 .bind(&UdpTransportFactoryParams {

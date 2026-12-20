@@ -1523,9 +1523,9 @@ dependencies = [
 
 [[package]]
 name = "ml-dsa"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+checksum = "38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f"
 dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
@@ -1538,9 +1538,9 @@ dependencies = [
 
 [[package]]
 name = "module-lattice"
-version = "0.2.4"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155"
+checksum = "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4"
 dependencies = [
  "ctutils",
  "hybrid-array",
@@ -1952,9 +1952,9 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
-version = "0.14.10"
+version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
+checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "pem",
  "ring",
@@ -3084,7 +3084,7 @@ dependencies = [
 
 [[package]]
 name = "xray-bench"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "xray-cli"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -3121,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "xray-config"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base64 0.23.1",
  "libc",
@@ -3142,7 +3142,7 @@ dependencies = [
 
 [[package]]
 name = "xray-core-rs"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3182,7 +3182,7 @@ dependencies = [
 
 [[package]]
 name = "xray-ffi"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "bytes",
  "libc",
@@ -3237,7 +3237,7 @@ dependencies = [
 
 [[package]]
 name = "xray-h2"
-version = "0.4.2000"
+version = "0.4.2001"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3278,7 +3278,7 @@ dependencies = [
 
 [[package]]
 name = "xray-proxy"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "xray-routing"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aho-corasick",
  "bytes",
@@ -3354,7 +3354,7 @@ dependencies = [
 
 [[package]]
 name = "xray-runtime"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -3448,7 +3448,7 @@ dependencies = [
 
 [[package]]
 name = "xray-transport"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3498,7 +3498,7 @@ dependencies = [
 
 [[package]]
 name = "xray-tun"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -3507,11 +3507,11 @@ dependencies = [
 
 [[package]]
 name = "xray-utls"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "xray-vless-encryption"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -3529,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "xray-wireguard"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",

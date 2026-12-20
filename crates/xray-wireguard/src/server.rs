@@ -82,6 +82,7 @@ impl Server {
     pub async fn start(config: ServerConfig) -> Result<Self, io::Error> {
         let stop = Stop::new();
         let wake = Arc::new(Notify::new());
+        let outgoing = Arc::<transport::Outgoing>::default();
         let (ip_tx, from_engine) = mpsc::channel(IP_PACKET_QUEUE);
         let (to_engine, ip_rx) = mpsc::channel(IP_PACKET_QUEUE);
 
@@ -97,6 +98,7 @@ impl Server {
             amnezia: None,
             cps_counter: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             listen_addr: Some(config.listen_addr),
+            outgoing: outgoing.clone(),
         };
 
         let peers = config.peers.iter().map(|p| {
@@ -146,6 +148,7 @@ impl Server {
                     mtu: config.mtu,
                     stop: stop.clone(),
                     wake: wake.clone(),
+                    outgoing: outgoing.clone(),
                 },
             )
             .build()

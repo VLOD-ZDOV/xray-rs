@@ -8,7 +8,7 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -19,6 +19,62 @@ use tokio::{
 use xray_transport::SocketProtector;
 fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "WireGuard closed")
+}
+
+/// The device's outgoing path from one end to the other, for a stopping
+/// client to wait until it is empty: the inner packets [`IpRx`] handed to the
+/// device, and the data datagrams [`Udp`] sent, one for each. A packet the
+/// device drops leaves the second count short for good; the wait has a
+/// deadline for that.
+#[derive(Default)]
+pub(crate) struct Outgoing {
+    /// Inner packets handed to the device, added once per batch.
+    taken: AtomicU64,
+    /// Data datagrams that carry a packet, added once per datagram.
+    sent: AtomicU64,
+    /// `taken` is final: the stack's channel is closed and empty.
+    drained: AtomicBool,
+    /// A stopping client waits on `wake`: only then does a send ring it.
+    waiting: AtomicBool,
+    wake: Notify,
+}
+impl Outgoing {
+    /// The datagram that WireGuard's transport data message with `len`
+    /// bytes is: longer than an empty keepalive (32 bytes), so it carries
+    /// an inner packet.
+    fn carries_packet(datagram: &[u8]) -> bool {
+        datagram.first() == Some(&4) && datagram.len() > 32
+    }
+    fn sent_one(&self) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        if self.waiting.load(Ordering::Relaxed) {
+            self.wake.notify_waiters();
+        }
+    }
+    /// What was handed to the device and not sent yet; `None` while the
+    /// stack may still hand over more.
+    fn in_flight(&self) -> Option<u64> {
+        self.drained.load(Ordering::Acquire).then(|| {
+            self.taken
+                .load(Ordering::Acquire)
+                .saturating_sub(self.sent.load(Ordering::Acquire))
+        })
+    }
+    /// Waits until the stack's channel is closed and empty and every packet
+    /// handed to the device has left as a datagram. A wake the relaxed flag
+    /// misses costs at most the 2 ms of the look again.
+    pub(crate) async fn flushed(&self) {
+        self.waiting.store(true, Ordering::Release);
+        loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.in_flight() == Some(0) {
+                return;
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(2), notified).await;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -37,6 +93,7 @@ pub(crate) struct Factory {
     pub(crate) cps_counter: Arc<AtomicU32>,
     /// A server binds its one socket here; a client binds any port.
     pub(crate) listen_addr: Option<SocketAddr>,
+    pub(crate) outgoing: Arc<Outgoing>,
 }
 /// A published carrier: a socket per enabled family, or one socket under
 /// `finalmask.udp` to the one peer.
@@ -62,6 +119,7 @@ pub(crate) struct Udp {
     reserved: Option<[u8; 3]>,
     amnezia: Option<Arc<crate::AmneziaConfig>>,
     cps_counter: Arc<AtomicU32>,
+    outgoing: Arc<Outgoing>,
 }
 impl Factory {
     /// Publish a complete, protected socket set in one step. The engine and its
@@ -166,6 +224,7 @@ impl UdpTransportFactory for Factory {
             reserved: self.reserved,
             amnezia: self.amnezia.clone(),
             cps_counter: Arc::clone(&self.cps_counter),
+            outgoing: self.outgoing.clone(),
         };
         Ok((udp.clone(), udp))
     }
@@ -178,7 +237,19 @@ impl UdpSend for Udp {
     fn max_number_of_packets_to_send(&self) -> usize {
         16
     }
-    async fn send_to(&self, mut packet: Packet, destination: SocketAddr) -> io::Result<()> {
+    async fn send_to(&self, packet: Packet, destination: SocketAddr) -> io::Result<()> {
+        // A transport data message with an inner IP packet in it.
+        let carries = Outgoing::carries_packet(&packet);
+        let result = self.send_datagram(packet, destination).await;
+        if carries {
+            // Sent or failed, it has left the device's path.
+            self.outgoing.sent_one();
+        }
+        result
+    }
+}
+impl Udp {
+    async fn send_datagram(&self, mut packet: Packet, destination: SocketAddr) -> io::Result<()> {
         let modifies_headers = self
             .amnezia
             .as_ref()
@@ -362,6 +433,7 @@ pub(crate) struct IpRx {
     pub(crate) mtu: u16,
     pub(crate) stop: Stop,
     pub(crate) wake: Arc<Notify>,
+    pub(crate) outgoing: Arc<Outgoing>,
 }
 impl IpSend for IpTx {
     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
@@ -384,8 +456,14 @@ impl IpRecv for IpRx {
             count = self.rx.recv_many(&mut self.batch, IP_PACKET_QUEUE) => count,
         };
         if count == 0 {
+            // The stack closed its channel, and all it sent is handed over.
+            self.outgoing.drained.store(true, Ordering::Release);
+            self.outgoing.wake.notify_waiters();
             return Err(closed());
         }
+        self.outgoing
+            .taken
+            .fetch_add(count as u64, Ordering::Release);
         // One notification exposes all newly freed channel slots to the stack.
         self.wake.notify_one();
         Ok(self.batch.drain(..))
@@ -418,6 +496,7 @@ mod batch_tests {
                 mtu: 1420,
                 stop: Stop::new(),
                 wake: Arc::new(Notify::new()),
+                outgoing: Arc::default(),
             },
         )
     }
@@ -500,6 +579,7 @@ mod udp_ready_send_tests {
             reserved: None,
             amnezia: None,
             cps_counter: Arc::new(AtomicU32::new(0)),
+            outgoing: Arc::default(),
         };
         (carrier, udp, local)
     }

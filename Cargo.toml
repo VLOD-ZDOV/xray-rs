@@ -23,7 +23,7 @@ resolver = "2"
 exclude = ["vendor/gotatun", "vendor/smoltcp", "vendor/quinn", "vendor/quinn-proto", "vendor/h2", "vendor/h3", "vendor/h3-quinn", "vendor/tokio-rustls", ".claude"]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 rust-version = "1.96"
 license = "MPL-2.0"
@@ -56,7 +56,7 @@ ghash = { version = "0.6", features = ["zeroize"] }
 # X.Y.PPRR: upstream patch release PP, fork release RR, so 0.4.2000 is h2
 # 0.4.20. The path is what this workspace builds; the version is what a
 # published crate depends on. See docs/vendored-forks.md.
-h2 = { package = "xray-h2", path = "vendor/h2", version = "0.4.2000" }
+h2 = { package = "xray-h2", path = "vendor/h2", version = "0.4.2001" }
 h3 = { package = "xray-h3", path = "vendor/h3", version = "=0.0.800" }
 h3-quinn = { package = "xray-h3-quinn", path = "vendor/h3-quinn", version = "=0.0.1000" }
 hkdf = "0.13"

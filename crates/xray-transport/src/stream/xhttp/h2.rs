@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{ready, Context, Poll, Waker};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::FutureExt;
 use h2::client::{self, ResponseFuture, SendRequest};
 use h2::{FlowControl, Ping, PingPong, Reason, RecvStream, SendStream};
@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 
+use super::read_gate::{self, ConnectionStreams, FrameCounter, ReadGate, StreamUnread};
 use crate::stream::h2_bdp::{BdpEstimator, BdpPings, BdpSampler};
 use crate::{BoxedTransportStream, MemoryClass};
 
@@ -43,6 +44,8 @@ const STREAM_WINDOW_SIZE: u32 = DEFAULT_H2_STREAM_RECEIVE_WINDOW;
 /// At the 4 MiB default, three full unread responses leave a complete stream
 /// window for other traffic. Four can exhaust it until a consumer reads or cancels;
 /// this is not an RSS bound (TLS, framing and application buffers add to it).
+/// A constrained host's gated connections keep it on top of what their
+/// streams hold and withhold (see `read_gate`).
 const CONNECTION_WINDOW_SIZE: u32 = H2_CONNECTION_RECEIVE_WINDOW;
 
 /// Stream credit goes back once a sixteenth of the opening window has been
@@ -55,9 +58,12 @@ const CONNECTION_WINDOW_SIZE: u32 = H2_CONNECTION_RECEIVE_WINDOW;
 const STREAM_WINDOW_UPDATE_FRACTION: u32 = 16;
 const MIN_STREAM_WINDOW_UPDATE: u32 = 4 * 1024;
 
-/// The stream window a constrained host opens with: a quarter of Go's, so
-/// that eight stalled downloads pin 8 MiB rather than 32. A reader that keeps
-/// up grows it back to [`STREAM_WINDOW_SIZE`] within two round trips.
+/// The stream window an adaptive connection without a read gate opens
+/// with: a quarter of Go's, so that eight stalled downloads pin 8 MiB rather
+/// than 32. A reader that keeps up grows it back to [`STREAM_WINDOW_SIZE`]
+/// within two round trips. A constrained host's connections, which have a
+/// gate, open every stream at the protocol's window instead (see
+/// `read_gate`).
 const CONSTRAINED_STREAM_WINDOW_SIZE: u32 = 1024 * 1024;
 
 /// Go's client never pings to grow a window, and a CDN sees every PING, so
@@ -69,35 +75,69 @@ const BDP_IDLE_SAMPLES: u32 = 3;
 pub enum H2ReceiveWindow {
     /// Fixed credit per stream: Go's 4 MiB, or the configured value.
     Fixed(u32),
-    /// Opens at `initial` and grows for a reader that keeps up, up to `max`.
-    Adaptive { initial: u32, max: u32 },
+    /// Stream windows that follow their readers, up to `max`.
+    ///
+    /// With a read gate (a constrained host's connections), each stream
+    /// opens at the protocol's 65,535 bytes, which the connection's SETTINGS
+    /// carry, plus a share of an opening budget; its window grows by grants
+    /// while its reader keeps up and shrinks while its queue stands, and the
+    /// connection window is `connection` on top of what the streams hold
+    /// unread and withhold (see `read_gate`). The gate, which pauses the
+    /// connection's socket reads, is a backstop behind them.
+    ///
+    /// Without a gate, streams open at `initial` and grow as grpc-go's BDP
+    /// estimator grows a window, on a connection window of `connection`.
+    Adaptive {
+        initial: u32,
+        max: u32,
+        connection: u32,
+    },
 }
 
 impl H2ReceiveWindow {
     /// A configured window stays as configured. Otherwise a constrained host
-    /// opens at [`CONSTRAINED_STREAM_WINDOW_SIZE`] and grows to the default.
+    /// gets stream windows that follow their readers, up to the default.
     pub(crate) fn for_config(config: &XhttpConfig, class: MemoryClass) -> Self {
         match class {
             MemoryClass::Constrained if !config.h2_stream_receive_window_configured => {
-                Self::Adaptive {
-                    initial: CONSTRAINED_STREAM_WINDOW_SIZE.min(config.h2_stream_receive_window),
-                    max: config.h2_stream_receive_window,
-                }
+                Self::constrained(config.h2_stream_receive_window)
             }
             _ => Self::Fixed(config.h2_stream_receive_window),
         }
     }
 
-    /// The window of a connection no XHTTP config shapes, opened as XHTTP
-    /// opens one without a configured window: Go's 4 MiB, or a quarter of it
-    /// growing back to 4 MiB on a constrained host.
+    /// Connections without XHTTP settings use the same host policy as XHTTP
+    /// with the window omitted. On constrained hosts each stream starts at
+    /// 65,535 bytes and receives additional credit after the response headers.
     pub(crate) fn for_host(class: MemoryClass) -> Self {
         match class {
-            MemoryClass::Constrained => Self::Adaptive {
-                initial: CONSTRAINED_STREAM_WINDOW_SIZE,
-                max: STREAM_WINDOW_SIZE,
-            },
+            MemoryClass::Constrained => Self::constrained(STREAM_WINDOW_SIZE),
             MemoryClass::Standard => Self::Fixed(STREAM_WINDOW_SIZE),
+        }
+    }
+
+    fn constrained(stream_window: u32) -> Self {
+        Self::Adaptive {
+            initial: CONSTRAINED_STREAM_WINDOW_SIZE.min(stream_window),
+            max: stream_window,
+            connection: CONNECTION_WINDOW_SIZE,
+        }
+    }
+
+    /// The connection window: what a connection without a gate opens with
+    /// and keeps, and what a gated adaptive one gives on top of what its
+    /// streams hold unread and withhold.
+    fn connection(self) -> u32 {
+        match self {
+            Self::Fixed(_) => CONNECTION_WINDOW_SIZE,
+            Self::Adaptive { connection, .. } => connection,
+        }
+    }
+
+    /// The most window a stream may have.
+    fn max(self) -> u32 {
+        match self {
+            Self::Fixed(window) | Self::Adaptive { max: window, .. } => window,
         }
     }
 
@@ -187,6 +227,8 @@ pub struct H2Client {
     driver: Arc<H2ConnectionDriver>,
     /// Where responses count the DATA they read, for an adaptive window.
     bdp: Option<Arc<BdpSampler>>,
+    /// The streams whose DATA counts against a shared read gate.
+    streams: Option<Arc<ConnectionStreams>>,
 }
 
 #[derive(Debug)]
@@ -228,7 +270,7 @@ impl H2Client {
             return self.start_fixed(request, body).await?.open().await;
         }
 
-        let (mut upload, response) = self.open_request(request, false).await?;
+        let (mut upload, response) = self.open_request(request, false, Carries::Download).await?;
 
         // Poll the response while the fixed body is flowing. Servers may
         // reject a request before consuming it; observing that status here
@@ -251,8 +293,28 @@ impl H2Client {
         request: Request<()>,
         body: Bytes,
     ) -> Result<H2PendingResponse, H2Error> {
+        self.start_fixed_as(request, body, Carries::Download).await
+    }
+
+    /// [`Self::start_fixed`] for an upload whose response is a status only.
+    /// On a constrained host its stream takes no opening window: the
+    /// response may come only once the upload ends, and carries nothing.
+    pub async fn start_fixed_upload(
+        &self,
+        request: Request<()>,
+        body: Bytes,
+    ) -> Result<H2PendingResponse, H2Error> {
+        self.start_fixed_as(request, body, Carries::Status).await
+    }
+
+    async fn start_fixed_as(
+        &self,
+        request: Request<()>,
+        body: Bytes,
+        carries: Carries,
+    ) -> Result<H2PendingResponse, H2Error> {
         let end_on_headers = body.is_empty();
-        let (mut upload, response) = self.open_request(request, end_on_headers).await?;
+        let (mut upload, response) = self.open_request(request, end_on_headers, carries).await?;
         if !end_on_headers {
             upload.send_owned(body).await?;
         }
@@ -269,13 +331,23 @@ impl H2Client {
         &self,
         request: Request<()>,
     ) -> Result<(H2Upload, H2PendingResponse), H2Error> {
-        self.open_request(request, false).await
+        self.open_request(request, false, Carries::Download).await
+    }
+
+    /// [`Self::start_streaming`] for an upload whose response is a status
+    /// only, as [`Self::start_fixed_upload`].
+    pub async fn start_streaming_upload(
+        &self,
+        request: Request<()>,
+    ) -> Result<(H2Upload, H2PendingResponse), H2Error> {
+        self.open_request(request, false, Carries::Status).await
     }
 
     async fn open_request(
         &self,
         request: Request<()>,
         end_on_headers: bool,
+        carries: Carries,
     ) -> Result<(H2Upload, H2PendingResponse), H2Error> {
         let response_is_bodyless = request.method() == Method::HEAD;
         let mut send_request = self
@@ -288,6 +360,12 @@ impl H2Client {
             .send_request(request, end_on_headers)
             .map_err(|source| protocol_error("request HEADERS could not be sent", source))?;
 
+        // Counted from before the response can arrive.
+        let id = response.stream_id().as_u32();
+        let unread = self.streams.as_ref().map(|streams| match carries {
+            Carries::Download => streams.register(id),
+            Carries::Status => streams.register_status_only(id),
+        });
         let shared = Arc::new(SharedSend::new(send, end_on_headers));
         Ok((
             H2Upload {
@@ -299,9 +377,20 @@ impl H2Client {
                 response_is_bodyless,
                 cancel_on_drop: true,
                 bdp: self.bdp.clone(),
+                unread,
             },
         ))
     }
+}
+
+/// What a request's response carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carries {
+    /// A download: on a constrained host its stream opens with a share of
+    /// the opening budget once the response headers arrive.
+    Download,
+    /// A status only, an upload's: its stream keeps the protocol's window.
+    Status,
 }
 
 /// Completes the HTTP/2 handshake on an already secured stream and starts its
@@ -334,20 +423,56 @@ pub async fn connect_h2_with_receive_window(
     connect_h2_with_window(io, read_idle, H2ReceiveWindow::Fixed(stream_receive_window)).await
 }
 
-/// Opens H2 with `window` and optional keepalive; connection credit stays
-/// 16 MiB. An adaptive window grows as grpc-go's BDP estimator grows one
-/// (see `crate::stream::h2_bdp`).
+/// Opens H2 with `window` and optional keepalive. A fixed window keeps
+/// 16 MiB of connection credit. An adaptive one's connections share the
+/// constrained host's read gate, and their streams' windows follow their
+/// readers (see `read_gate`).
 pub async fn connect_h2_with_window(
+    io: BoxedTransportStream,
+    read_idle: Option<Duration>,
+    window: H2ReceiveWindow,
+) -> Result<H2Client, H2Error> {
+    let gate = matches!(window, H2ReceiveWindow::Adaptive { .. }).then(ReadGate::constrained);
+    connect_h2_with_gate(io, read_idle, window, gate).await
+}
+
+/// [`connect_h2_with_window`] whose reads pause while the connections
+/// sharing `gate` hold its limit of response DATA unread. With an adaptive
+/// window its streams' windows follow their readers.
+pub async fn connect_h2_with_gate(
     mut io: BoxedTransportStream,
     read_idle: Option<Duration>,
     window: H2ReceiveWindow,
+    gate: Option<Arc<ReadGate>>,
 ) -> Result<H2Client, H2Error> {
     // XHTTP cannot use Vision direct mode, so retaining TLS record boundaries
     // after the stream has moved into h2 is pure overhead.
     io.release_record_alignment();
 
     let read_idle = read_idle.filter(|duration| !duration.is_zero());
-    let (io, last_read) = WatchedIo::new(io, read_idle.is_some());
+    // A gated adaptive window's streams regulate their own windows (see
+    // `read_gate`).
+    let streams = gate.map(|gate| match window {
+        H2ReceiveWindow::Adaptive { connection, .. } => {
+            ConnectionStreams::with_stream_windows(gate, connection as usize, window.max())
+        }
+        H2ReceiveWindow::Fixed(_) => ConnectionStreams::new(gate),
+    });
+    let connection_window = window.connection();
+    // Regulated streams open with the protocol's window and are granted
+    // more one by one (see `read_gate`); nothing is left for SETTINGS or the
+    // BDP estimator to set.
+    let regulated = streams.as_ref().is_some_and(|streams| streams.regulates());
+    let stream_window = if regulated {
+        read_gate::PROTOCOL_WINDOW as u32
+    } else {
+        window.initial()
+    };
+    let (io, last_read) = WatchedIo::new(io, read_idle.is_some(), streams.clone());
+    let windows = streams
+        .as_ref()
+        .filter(|streams| streams.regulates())
+        .cloned();
     // The opening SETTINGS frame carries what x/net/http2's
     // `Transport.newClientConn` writes, in the same order: ENABLE_PUSH=0,
     // INITIAL_WINDOW_SIZE, MAX_FRAME_SIZE, MAX_HEADER_LIST_SIZE. h2 encodes
@@ -357,8 +482,8 @@ pub async fn connect_h2_with_window(
         .enable_push(false)
         .max_frame_size(GO_MAX_READ_FRAME_SIZE)
         .max_header_list_size(GO_MAX_HEADER_LIST_SIZE)
-        .initial_window_size(window.initial())
-        .initial_connection_window_size(CONNECTION_WINDOW_SIZE)
+        .initial_window_size(stream_window)
+        .initial_connection_window_size(connection_window)
         .stream_window_update_threshold(window.update_threshold())
         .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS);
     let (send_request, mut connection) = builder
@@ -380,8 +505,9 @@ pub async fn connect_h2_with_window(
         },
     );
     let bdp = match window {
+        _ if regulated => None,
         H2ReceiveWindow::Fixed(_) => None,
-        H2ReceiveWindow::Adaptive { initial, max } => ping_pong.map(|ping_pong| BdpPings {
+        H2ReceiveWindow::Adaptive { initial, max, .. } => ping_pong.map(|ping_pong| BdpPings {
             sampler: Arc::default(),
             ping_pong,
             estimator: BdpEstimator::new(initial, max),
@@ -391,12 +517,13 @@ pub async fn connect_h2_with_window(
     let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
 
     let driver = Arc::new(H2ConnectionDriver {
-        task: tokio::spawn(drive_connection(connection, keepalive, bdp)),
+        task: tokio::spawn(drive_connection(connection, keepalive, bdp, windows)),
     });
     Ok(H2Client {
         send_request,
         driver,
         bdp: sampler,
+        streams,
     })
 }
 
@@ -404,9 +531,19 @@ async fn drive_connection(
     mut connection: client::Connection<WatchedIo, Bytes>,
     keepalive: Option<H2Keepalive>,
     bdp: Option<BdpPings>,
+    windows: Option<Arc<ConnectionStreams>>,
 ) -> Result<(), h2::Error> {
     let sampler = bdp.as_ref().map(|bdp| Arc::clone(&bdp.sampler));
     let connection = poll_fn(move |cx| {
+        if let Some(target) = windows
+            .as_ref()
+            .and_then(|windows| windows.take_target(cx.waker()))
+        {
+            // The connection window plus what the streams hold and
+            // withhold: a higher target goes to the peer at once, a lower one
+            // takes effect as readers return what they took.
+            connection.set_target_window_size(target);
+        }
         if let Some(sampler) = &sampler {
             if let Some(window) = sampler.take_window(cx.waker()) {
                 // h2 refuses a SETTINGS while our previous one is
@@ -468,15 +605,23 @@ impl LastRead {
 struct WatchedIo {
     io: BoxedTransportStream,
     last_read: Option<Arc<LastRead>>,
+    /// The streams whose DATA counts against the read gate, and the frame
+    /// counter that follows the reads.
+    gate: Option<(Arc<ConnectionStreams>, FrameCounter)>,
 }
 
 impl WatchedIo {
-    fn new(io: BoxedTransportStream, enabled: bool) -> (Self, Option<Arc<LastRead>>) {
+    fn new(
+        io: BoxedTransportStream,
+        enabled: bool,
+        streams: Option<Arc<ConnectionStreams>>,
+    ) -> (Self, Option<Arc<LastRead>>) {
         let last_read = enabled.then(|| Arc::new(LastRead::new()));
         (
             Self {
                 io,
                 last_read: last_read.clone(),
+                gate: streams.map(|streams| (streams, FrameCounter::default())),
             },
             last_read,
         )
@@ -485,15 +630,47 @@ impl WatchedIo {
 
 impl AsyncRead for WatchedIo {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        // Between frames, a closed gate stops the read; within one, the read
+        // takes no more than the rest of the frame while the gate is closed.
+        let mut frame_left = None;
+        if let Some((streams, counter)) = &this.gate {
+            let left = counter.frame_left();
+            if left > 0 {
+                frame_left = streams.gate().is_closed().then_some(left);
+            } else if !streams.gate().poll_open(cx) {
+                // A closed gate is not a silent peer: the read-idle clock
+                // starts again once the gate opens.
+                if let Some(last_read) = &this.last_read {
+                    last_read.mark();
+                }
+                return Poll::Pending;
+            }
+        }
         let before = output.filled().len();
-        let polled = Pin::new(&mut self.io).poll_read(cx, output);
+        let polled = match frame_left {
+            Some(left) if left < output.remaining() => {
+                // A read buffer over the next `left` bytes of `output`,
+                // initialized first so that no `unsafe` is needed; this runs
+                // only while the gate is closed.
+                let mut limited = ReadBuf::new(output.initialize_unfilled_to(left));
+                let polled = Pin::new(&mut this.io).poll_read(cx, &mut limited);
+                let read = limited.filled().len();
+                output.advance(read);
+                polled
+            }
+            _ => Pin::new(&mut this.io).poll_read(cx, output),
+        };
         if matches!(polled, Poll::Ready(Ok(()))) && output.filled().len() > before {
-            if let Some(last_read) = &self.last_read {
+            if let Some(last_read) = &this.last_read {
                 last_read.mark();
+            }
+            if let Some((streams, counter)) = &mut this.gate {
+                counter.observe(streams, &output.filled()[before..]);
             }
         }
         polled
@@ -832,6 +1009,7 @@ pub struct H2PendingResponse {
     response_is_bodyless: bool,
     cancel_on_drop: bool,
     bdp: Option<Arc<BdpSampler>>,
+    unread: Option<StreamUnread>,
 }
 
 impl H2PendingResponse {
@@ -874,12 +1052,52 @@ impl H2PendingResponse {
             ));
         }
 
-        Ok(H2ResponseBody::new(
+        let mut body = H2ResponseBody::new(
             parts.headers,
             Some(recv),
             self.shared.clone(),
             self.bdp.take(),
-        ))
+        );
+        body.unread = self.unread.take();
+        if let (Some(unread), Some(flow)) = (&body.unread, body.flow.as_mut()) {
+            // A regulated stream opens with its share of the opening budget.
+            let grant = unread.opening_grant();
+            if grant > 0 {
+                let _ = flow.grant_capacity(grant);
+            }
+        }
+
+        if let (Some(unread), Some(received)) = (&body.unread, &body.received) {
+            // A gate that resets this stream, because its reader took nothing
+            // while others waited, drops what it holds unread and fails the
+            // reader.
+            let received = Arc::clone(received);
+            let shared = Arc::clone(&body.shared);
+            let mut flow = body.flow.clone();
+            unread.on_reset(Box::new(move |withheld| {
+                {
+                    let mut guard = lock_received(&received);
+                    // The connection gets back the credit of what is dropped
+                    // here, and of what the stream withheld: the reader that
+                    // would have returned it may never read again.
+                    let dropped: usize = guard.chunks.iter().map(Bytes::len).sum();
+                    if let Some(flow) = flow.as_mut() {
+                        let _ = flow.release_capacity(dropped + withheld);
+                    }
+                    guard.chunks.clear();
+                    guard.block = BytesMut::new();
+                    guard.end = Some(ReceivedEnd::Failed(
+                        "HTTP/2 response reset: its reader took nothing while the read gate was closed"
+                            .to_owned(),
+                    ));
+                    if let Some(reader) = guard.reader.take() {
+                        reader.wake();
+                    }
+                }
+                shared.cancel();
+            }));
+        }
+        Ok(body)
     }
 }
 
@@ -909,15 +1127,61 @@ pub struct H2ResponseBody {
     failure: Option<String>,
     shared: Arc<SharedSend>,
     bdp: Option<Arc<BdpSampler>>,
+    /// This response's DATA as a read gate counts it.
+    unread: Option<StreamUnread>,
 }
+
+/// How large the blocks are that DATA waiting for a reader is copied into.
+///
+/// A copy of its own for every waiting frame (several KiB each, freed in the
+/// order readers take them) left the allocator about half again as much
+/// dirty but unused memory as the frames held, interleaved with the TUN's
+/// short-lived packets: each MiB of receive window cost about 2.3 MiB of
+/// process footprint on a phone profile, as measured on macOS. Frames copied end to end into
+/// blocks of one size need fewer allocations, which the allocator reuses.
+const RECEIVED_BLOCK_SIZE: usize = 16 * 1024;
 
 /// DATA received for one response and not yet read, filled by
 /// [`drain_response`].
 #[derive(Debug, Default)]
 struct ReceivedBody {
     chunks: VecDeque<Bytes>,
+    /// The rest of the block the last waiting frame was copied into; empty
+    /// whenever nothing waits, so an idle response holds no block.
+    block: BytesMut,
     end: Option<ReceivedEnd>,
     reader: Option<Waker>,
+}
+
+impl ReceivedBody {
+    /// Queues a frame for the reader. One that has to wait behind others is
+    /// copied out of h2's read buffer, end to end into shared blocks.
+    fn push(&mut self, chunk: Bytes) {
+        if self.chunks.is_empty() {
+            self.chunks.push_back(chunk);
+            return;
+        }
+        let mut data = &chunk[..];
+        while !data.is_empty() {
+            if self.block.capacity() == self.block.len() {
+                self.block = BytesMut::with_capacity(RECEIVED_BLOCK_SIZE);
+            }
+            let take = (self.block.capacity() - self.block.len()).min(data.len());
+            self.block.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            self.chunks.push_back(self.block.split().freeze());
+        }
+    }
+
+    /// The next frame for the reader. With nothing left waiting, the block
+    /// goes too: the frames still in it keep it only as long as they live.
+    fn pop(&mut self) -> Option<Bytes> {
+        let chunk = self.chunks.pop_front();
+        if self.chunks.is_empty() {
+            self.block = BytesMut::new();
+        }
+        chunk
+    }
 }
 
 #[derive(Debug)]
@@ -937,8 +1201,8 @@ fn lock_received(received: &Mutex<ReceivedBody>) -> MutexGuard<'_, ReceivedBody>
 /// h2 keeps every received frame as a slice of its shared read buffer, so
 /// frames queued behind a slow or paused reader pin roughly twice their size:
 /// eight stalled streams held about 60 MiB for 32 MiB of window. A frame that
-/// has to wait is therefore copied to an exact-size buffer; a frame the reader
-/// takes at once is passed through. Flow control is unchanged: credit returns
+/// has to wait is therefore copied (see [`ReceivedBody::push`]); a frame the
+/// reader takes at once is passed through. Flow control is unchanged: credit returns
 /// to the peer only as the reader consumes bytes.
 async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>) {
     let end = loop {
@@ -956,14 +1220,12 @@ async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>
         while let Some(data) = next.take() {
             match data {
                 Ok(chunk) if chunk.is_empty() => {}
-                Ok(chunk) => {
-                    let chunk = if guard.chunks.is_empty() {
-                        chunk
-                    } else {
-                        Bytes::copy_from_slice(&chunk)
-                    };
-                    guard.chunks.push_back(chunk);
+                // A response its gate reset keeps nothing more, and gives
+                // the connection back the credit of what it drops.
+                Ok(chunk) if guard.end.is_some() => {
+                    let _ = recv.flow_control().release_capacity(chunk.len());
                 }
+                Ok(chunk) => guard.push(chunk),
                 Err(source) => {
                     failure = Some(format!("HTTP/2 response DATA failed: {source}"));
                     break;
@@ -1008,6 +1270,7 @@ impl H2ResponseBody {
                 failure: None,
                 shared,
                 bdp,
+                unread: None,
             };
         };
         let flow = recv.flow_control().clone();
@@ -1024,6 +1287,7 @@ impl H2ResponseBody {
             failure: None,
             shared,
             bdp,
+            unread: None,
         }
     }
 
@@ -1037,6 +1301,16 @@ impl H2ResponseBody {
         self.trailers.as_ref()
     }
 
+    /// Releases to h2 the credit this stream withheld.
+    fn release_withheld(&mut self) {
+        if let (Some(unread), Some(flow)) = (&self.unread, self.flow.as_mut()) {
+            let withheld = unread.take_withheld();
+            if withheld > 0 {
+                let _ = flow.release_capacity(withheld);
+            }
+        }
+    }
+
     fn fail(&mut self, message: String) -> io::Error {
         self.failure = Some(message.clone());
         self.shared.cancel();
@@ -1046,6 +1320,9 @@ impl H2ResponseBody {
 
 impl Drop for H2ResponseBody {
     fn drop(&mut self) {
+        // h2 releases a closed stream's credit only once every handle to it
+        // is gone, and the upload half may outlive this.
+        self.release_withheld();
         if !self.eof {
             self.shared.cancel();
         }
@@ -1091,7 +1368,7 @@ impl AsyncRead for H2ResponseBody {
                 break;
             };
             let mut guard = lock_received(received);
-            if let Some(chunk) = guard.chunks.pop_front() {
+            if let Some(chunk) = guard.pop() {
                 drop(guard);
                 this.pending = chunk;
                 continue;
@@ -1102,9 +1379,11 @@ impl AsyncRead for H2ResponseBody {
             match guard.end.take() {
                 Some(ReceivedEnd::Trailers(trailers)) => {
                     drop(guard);
+                    this.release_withheld();
                     this.trailers = trailers;
                     this.received = None;
                     this.flow = None;
+                    this.unread = None;
                     this.eof = true;
                     return Poll::Ready(Ok(()));
                 }
@@ -1114,14 +1393,34 @@ impl AsyncRead for H2ResponseBody {
                 }
                 None => {
                     guard.reader = Some(cx.waker().clone());
+                    drop(guard);
+                    if let Some(unread) = &this.unread {
+                        unread.ran_dry();
+                    }
                     return Poll::Pending;
                 }
             }
         }
 
         if copied > 0 {
+            // The stream may withhold part of what was read, or get back
+            // what it withheld (see `read_gate::regulate`).
+            let (returned, grant) = match &this.unread {
+                Some(unread) => unread.consumed(copied),
+                None => (copied, 0),
+            };
             let release = match this.flow.as_mut() {
-                Some(flow) => flow.release_capacity(copied),
+                Some(flow) => {
+                    let released = if returned > 0 {
+                        flow.release_capacity(returned)
+                    } else {
+                        Ok(())
+                    };
+                    if grant > 0 {
+                        let _ = flow.grant_capacity(grant);
+                    }
+                    released
+                }
                 None => Ok(()),
             };
             if let Err(source) = release {
@@ -1157,6 +1456,36 @@ mod tests {
     use super::*;
     use crate::stream::XhttpConfigInput;
 
+    #[test]
+    fn waiting_frames_share_blocks_and_an_idle_body_keeps_none() {
+        let mut body = ReceivedBody::default();
+        let frames: Vec<Vec<u8>> = (0..6u8).map(|i| vec![i; 7 * 1024]).collect();
+        for frame in &frames {
+            body.push(Bytes::copy_from_slice(frame));
+        }
+        // The first frame passes through; the next five (35 KiB) are copied
+        // end to end into three 16 KiB blocks, two of them split at a block's
+        // end.
+        let copied: Vec<Bytes> = body.chunks.iter().skip(1).cloned().collect();
+        assert_eq!(copied.len(), 7);
+        assert_eq!(
+            copied[1].as_ptr(),
+            copied[0].as_ptr().wrapping_add(7 * 1024),
+            "frames share a block"
+        );
+        let mut read = Vec::new();
+        while let Some(chunk) = body.pop() {
+            read.extend_from_slice(&chunk);
+        }
+        assert_eq!(read, frames.concat());
+        assert_eq!(body.block.capacity(), 0, "an idle body holds no block");
+        // A frame larger than a block is split over blocks.
+        body.push(Bytes::from_static(b"first"));
+        body.push(Bytes::from(vec![9u8; 40 * 1024]));
+        assert_eq!(body.chunks.len(), 1 + 3);
+        assert!(body.chunks.iter().all(|c| c.len() <= RECEIVED_BLOCK_SIZE));
+    }
+
     fn config(window: Option<u32>) -> XhttpConfig {
         XhttpConfig::normalize(XhttpConfigInput {
             h2_stream_receive_window: window,
@@ -1175,22 +1504,29 @@ mod tests {
 
     #[test]
     fn a_constrained_host_opens_smaller_and_grows_to_the_default() {
+        let default = H2ReceiveWindow::Adaptive {
+            initial: 1 << 20,
+            max: 4 << 20,
+            connection: 16 << 20,
+        };
         assert_eq!(
             H2ReceiveWindow::for_config(&config(None), MemoryClass::Constrained),
-            H2ReceiveWindow::Adaptive {
-                initial: 1 << 20,
-                max: 4 << 20
-            }
+            default
         );
+        assert_eq!(H2ReceiveWindow::for_host(MemoryClass::Constrained), default);
+        assert_eq!(H2ReceiveWindow::Fixed(4 << 20).connection(), 16 << 20);
     }
 
     #[test]
     fn a_configured_window_stays_fixed_on_every_host() {
         for class in [MemoryClass::Standard, MemoryClass::Constrained] {
-            assert_eq!(
-                H2ReceiveWindow::for_config(&config(Some(8 << 20)), class),
-                H2ReceiveWindow::Fixed(8 << 20)
-            );
+            // Explicitly setting the adaptive ceiling also opts out of adaptation.
+            for bytes in [4 << 20, 8 << 20] {
+                assert_eq!(
+                    H2ReceiveWindow::for_config(&config(Some(bytes)), class),
+                    H2ReceiveWindow::Fixed(bytes)
+                );
+            }
         }
     }
 }

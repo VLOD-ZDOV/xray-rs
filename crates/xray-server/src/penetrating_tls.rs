@@ -335,7 +335,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ServerPenetratingTlsStream<S> {
                 let (raw_stream, _) = stream.as_mut().get_mut();
                 Pin::new(raw_stream).poll_write(cx, input)
             }
-            ServerPenetratingTlsState::Direct { stream, .. } => Pin::new(stream).poll_write(cx, input),
+            ServerPenetratingTlsState::Direct { stream, .. } => {
+                Pin::new(stream).poll_write(cx, input)
+            }
             ServerPenetratingTlsState::Tls { stream: None, .. }
             | ServerPenetratingTlsState::ReadDirect { stream: None, .. } => {
                 Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
@@ -381,7 +383,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ServerPenetratingTlsStrea
                 stream: Some(stream),
                 ..
             } => Pin::new(stream).poll_write(cx, input),
-            ServerPenetratingTlsState::Direct { stream, .. } => Pin::new(stream).poll_write(cx, input),
+            ServerPenetratingTlsState::Direct { stream, .. } => {
+                Pin::new(stream).poll_write(cx, input)
+            }
             ServerPenetratingTlsState::Tls { stream: None, .. }
             | ServerPenetratingTlsState::ReadDirect { stream: None, .. } => {
                 Poll::Ready(Err(io::Error::other("TLS stream was already taken")))
@@ -556,10 +560,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn make_tls_pair() -> (
-        tokio_rustls::TlsAcceptor,
-        tokio_rustls::TlsConnector,
-    ) {
+    fn make_tls_pair() -> (tokio_rustls::TlsAcceptor, tokio_rustls::TlsConnector) {
         let key_pair = rcgen::KeyPair::generate().unwrap();
         let params = rcgen::CertificateParams::new(vec!["test.local".to_owned()]).unwrap();
         let cert = params.self_signed(&key_pair).unwrap();
@@ -636,7 +637,10 @@ mod tests {
             Pin::new(&mut server).poll_write_direct(&mut cx, b"raw-out"),
             Poll::Ready(Ok(7))
         ));
-        assert!(matches!(server.state, ServerPenetratingTlsState::Direct { .. }));
+        assert!(matches!(
+            server.state,
+            ServerPenetratingTlsState::Direct { .. }
+        ));
         assert_eq!(server.handshake_info().name, "");
 
         let mut reply = [0u8; 7];
