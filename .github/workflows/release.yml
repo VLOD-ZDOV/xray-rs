@@ -41,12 +41,9 @@ jobs:
           - { name: xray-linux-musl-amd64, target: x86_64-unknown-linux-musl, os: ubuntu-24.04, cross: true }
           - { name: xray-linux-musl-arm64, target: aarch64-unknown-linux-musl, os: ubuntu-24.04, cross: true }
           - { name: xray-linux-musl-arm32, target: armv7-unknown-linux-musleabihf, os: ubuntu-24.04, cross: true }
-          - { name: xray-macos-arm64, target: aarch64-apple-darwin, os: macos-latest, optional: true }
-          - { name: xray-macos-amd64, target: x86_64-apple-darwin, os: macos-latest, optional: true }
           - { name: xray-windows-amd64, target: x86_64-pc-windows-msvc, os: windows-latest, ext: .exe }
           - { name: xray-windows-arm64, target: aarch64-pc-windows-msvc, os: windows-latest, ext: .exe }
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.optional == true }}
     env:
       # Keep the runner's home and checkout paths out of the binary.
       RUSTFLAGS: --remap-path-prefix=/home/runner=~ --remap-path-prefix=/Users/runner=~ --remap-path-prefix=C:\Users\runneradmin=~ --remap-path-prefix=${{ github.workspace }}=.
@@ -175,3 +172,36 @@ jobs:
           body_path: release-notes.md
           make_latest: true
           files: dist/*
+
+  # Best-effort macOS builds: GitHub hosted macOS arm64 runners frequently hit
+  # capacity outages and fail before scheduling, so keep them decoupled from
+  # the main Linux/Windows release job and attach assets once published.
+  build-macos:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [release]
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: xray-macos-arm64, target: aarch64-apple-darwin }
+          - { name: xray-macos-amd64, target: x86_64-apple-darwin }
+    runs-on: macos-latest
+    env:
+      RUSTFLAGS: --remap-path-prefix=/Users/runner=~ --remap-path-prefix=${{ github.workspace }}=.
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --release -p xray-server --target ${{ matrix.target }}
+      - name: Package and upload to release
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/xray-server dist/${{ matrix.name }}
+          cd dist && shasum -a 256 ${{ matrix.name }} > ${{ matrix.name }}.sha256
+          gh release upload "$GITHUB_REF_NAME" ${{ matrix.name }} ${{ matrix.name }}.sha256 --clobber
