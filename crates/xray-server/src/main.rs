@@ -89,7 +89,7 @@ use config::{
 };
 
 // 3x-ui reads the second word of `-version` output as the core version.
-pub(crate) const COMPAT_VERSION: &str = "26.11.9";
+pub(crate) const COMPAT_VERSION: &str = "26.12.22";
 
 /// Writes to stdout, ignoring a closed pipe (`xray-server ... | head`).
 macro_rules! outln {

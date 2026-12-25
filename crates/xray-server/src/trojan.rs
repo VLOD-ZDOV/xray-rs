@@ -242,6 +242,7 @@ where
 
     let mut early = buf.split_off(header_len);
     let user_policy = crate::policy::for_level(user.level);
+    let mut revoked = crate::vless::subscribe_revocation(&ctx.tag, &user.email);
     let _online = match stats::get().try_connect(&user.email, user.level, peer.ip()) {
         Ok(guard) => guard,
         Err(reason) => {
@@ -316,7 +317,7 @@ where
             target_w.write_all(&early).await?;
             traffic.up(early.len());
             let activity = Activity::new();
-            crate::vless::relay_policy(
+            crate::vless::relay_policy_revokable(
                 crate::vless::copy_buf_limited(
                     &mut uplink,
                     &mut target_w,
@@ -335,6 +336,7 @@ where
                 ),
                 &activity,
                 user_policy,
+                &mut revoked,
             )
             .await
         }

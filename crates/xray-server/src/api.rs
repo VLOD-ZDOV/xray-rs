@@ -1416,6 +1416,7 @@ impl InboundManager {
             if let Some(h) = entry.udp_abort {
                 h.abort();
             }
+            crate::vless::revoke_inbound(tag);
             true
         } else {
             false

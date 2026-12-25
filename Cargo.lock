@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "xray-server"
-version = "26.11.9"
+version = "26.12.22"
 dependencies = [
  "aes",
  "aes-gcm",

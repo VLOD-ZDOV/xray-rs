@@ -105,6 +105,7 @@ where
     let user_email = server_users[hs.user_index].email.clone();
     let user_level = levels.get(hs.user_index).copied().unwrap_or(0);
     let user_policy = crate::policy::for_level(user_level);
+    let mut revoked = crate::vless::subscribe_revocation(&ctx.tag, &user_email);
     let _online = match stats::get().try_connect(&user_email, user_level, peer.ip()) {
         Ok(guard) => guard,
         Err(reason) => {
@@ -189,7 +190,7 @@ where
             }
 
             let activity = Activity::new();
-            crate::vless::relay_policy(
+            crate::vless::relay_policy_revokable(
                 crate::vless::copy_buf_limited(
                     &mut server_r,
                     &mut target_w,
@@ -208,6 +209,7 @@ where
                 ),
                 &activity,
                 user_policy,
+                &mut revoked,
             )
             .await
         }

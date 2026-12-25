@@ -5565,7 +5565,7 @@ mod tests {
     fn reads_sections_and_aliases_like_xray() {
         let raw = r#"{
           "Log": {"loglevel": "warning"},
-          "version": {"min": "26.10", "max": "26.11.9"},
+          "version": {"min": "26.10", "max": "26.12.22"},
           "inbounds": [
             {"tag": "m", "port": 1080, "listen": "127.0.0.1", "protocol": "mixed"},
             {"tag": "t", "port": 1081, "listen": "127.0.0.1", "protocol": "tunnel",
@@ -5577,10 +5577,10 @@ mod tests {
         assert_eq!(config.log.level, "warning");
         assert_eq!(config.inbounds[0].protocol, InboundProtocol::Socks);
         assert_eq!(config.inbounds[1].protocol, InboundProtocol::Dokodemo);
-        let too_new = r#"{"version": {"min": "26.12"}, "inbounds": []}"#;
+        let too_new = r#"{"version": {"min": "27.1"}, "inbounds": []}"#;
         assert_eq!(
             parse(too_new).err().unwrap(),
-            "this config must be run on version 26.12 or higher"
+            "this config must be run on version 27.1 or higher"
         );
         let too_old = r#"{"version": {"max": "26.10.30"}, "inbounds": []}"#;
         assert_eq!(

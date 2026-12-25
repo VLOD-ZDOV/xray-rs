@@ -152,6 +152,7 @@ where
         .map(|u| (u.email.as_str(), u.level))
         .unwrap_or_default();
     let user_policy = crate::policy::for_level(level);
+    let mut revoked = crate::vless::subscribe_revocation(&ctx.tag, email);
     let _online = match stats::get().try_connect(email, level, peer.ip()) {
         Ok(guard) => guard,
         Err(reason) => {
@@ -199,7 +200,7 @@ where
     let (mut target_r, mut target_w) = tokio::io::split(outbound_stream);
 
     let activity = Activity::new();
-    crate::vless::relay_policy(
+    crate::vless::relay_policy_revokable(
         crate::vless::copy_buf_limited(
             &mut client_r,
             &mut target_w,
@@ -218,6 +219,7 @@ where
         ),
         &activity,
         user_policy,
+        &mut revoked,
     )
     .await
 }

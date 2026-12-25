@@ -980,6 +980,7 @@ impl Context {
         {
             return Err(format!("User {email} not found."));
         }
+        revoke_user(&self.tag, email);
         Ok(())
     }
 
@@ -1130,6 +1131,7 @@ where
         stream.release_record_alignment();
     }
     let user_policy = crate::policy::for_level(user.level);
+    let mut revoked = subscribe_revocation(&ctx.tag, &user.email);
     let _online = match stats::get().try_connect(&user.email, user.level, peer.ip()) {
         Ok(guard) => guard,
         Err(reason) => {
@@ -1246,7 +1248,7 @@ where
                 let (mut target_r, mut target_w) = tokio::io::split(target);
 
                 let activity = Activity::new();
-                relay_policy(
+                relay_policy_revokable(
                     copy_buf_limited(
                         &mut client_r,
                         &mut target_w,
@@ -1265,6 +1267,7 @@ where
                     ),
                     &activity,
                     user_policy,
+                    &mut revoked,
                 )
                 .await
             } else {
@@ -1284,7 +1287,7 @@ where
 
                 let (mut uplink, mut downlink) = tokio::io::split(stream);
                 let activity = Activity::new();
-                relay_policy(
+                relay_policy_revokable(
                     copy_buf_limited(
                         &mut uplink,
                         &mut target_w,
@@ -1303,6 +1306,7 @@ where
                     ),
                     &activity,
                     user_policy,
+                    &mut revoked,
                 )
                 .await
             }
@@ -1540,6 +1544,129 @@ pub(crate) async fn relay(
     activity: &Activity,
 ) -> io::Result<()> {
     relay_policy(up, down, activity, crate::policy::get()).await
+}
+
+/// Per-inbound and per-user cancellation hub matching Xray-core v26.12.22 (#7545):
+/// removing a user or inbound via HandlerService closes its active connections.
+#[derive(Default)]
+struct RevocationHub {
+    inbounds: RwLock<std::collections::HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    users: RwLock<std::collections::HashMap<(String, String), tokio::sync::watch::Sender<u64>>>,
+}
+
+static REVOCATION_HUB: std::sync::LazyLock<RevocationHub> =
+    std::sync::LazyLock::new(RevocationHub::default);
+
+pub(crate) struct RevocationToken {
+    inbound: tokio::sync::watch::Receiver<u64>,
+    user: Option<tokio::sync::watch::Receiver<u64>>,
+}
+
+impl RevocationToken {
+    pub(crate) async fn cancelled(&mut self) {
+        match &mut self.user {
+            Some(user_rx) => {
+                tokio::select! {
+                    _ = self.inbound.changed() => {}
+                    _ = user_rx.changed() => {}
+                }
+            }
+            None => {
+                let _ = self.inbound.changed().await;
+            }
+        }
+    }
+}
+
+pub(crate) fn subscribe_revocation(inbound_tag: &str, email: &str) -> RevocationToken {
+    let inbound = {
+        let existing = REVOCATION_HUB
+            .inbounds
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(inbound_tag)
+            .map(tokio::sync::watch::Sender::subscribe);
+        match existing {
+            Some(rx) => rx,
+            None => {
+                let mut map = REVOCATION_HUB
+                    .inbounds
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                map.entry(inbound_tag.to_owned())
+                    .or_insert_with(|| tokio::sync::watch::channel(0).0)
+                    .subscribe()
+            }
+        }
+    };
+    let user = if email.is_empty() {
+        None
+    } else {
+        let key = (inbound_tag.to_owned(), email.to_ascii_lowercase());
+        let existing = REVOCATION_HUB
+            .users
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .map(tokio::sync::watch::Sender::subscribe);
+        Some(match existing {
+            Some(rx) => rx,
+            None => {
+                let mut map = REVOCATION_HUB
+                    .users
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                map.entry(key)
+                    .or_insert_with(|| tokio::sync::watch::channel(0).0)
+                    .subscribe()
+            }
+        })
+    };
+    RevocationToken { inbound, user }
+}
+
+pub(crate) fn revoke_user(inbound_tag: &str, email: &str) {
+    if email.is_empty() {
+        return;
+    }
+    let key = (inbound_tag.to_owned(), email.to_ascii_lowercase());
+    let removed = REVOCATION_HUB
+        .users
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&key);
+    if let Some(tx) = removed {
+        tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+}
+
+pub(crate) fn revoke_inbound(inbound_tag: &str) {
+    let removed = REVOCATION_HUB
+        .inbounds
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(inbound_tag);
+    if let Some(tx) = removed {
+        tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+    REVOCATION_HUB
+        .users
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(tag, _), _| tag != inbound_tag);
+}
+
+pub(crate) async fn relay_policy_revokable(
+    up: impl std::future::Future<Output = io::Result<()>>,
+    down: impl std::future::Future<Output = io::Result<()>>,
+    activity: &Activity,
+    policy: crate::policy::PolicySettings,
+    revoked: &mut RevocationToken,
+) -> io::Result<()> {
+    tokio::select! {
+        res = relay_policy(up, down, activity, policy) => res,
+        _ = revoked.cancelled() => Ok(()),
+    }
 }
 
 pub(crate) async fn relay_policy(
@@ -2569,5 +2696,48 @@ mod tests {
         assert_eq!(&rest, b"pong");
 
         copy_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn revocation_closes_active_relay_on_user_or_inbound_removal() {
+        let mut user_tok = subscribe_revocation("rev-in", "alice@example.com");
+        let activity = Activity::new();
+        let relay_task = tokio::spawn(async move {
+            relay_policy_revokable(
+                std::future::pending(),
+                std::future::pending(),
+                &activity,
+                crate::policy::PolicySettings::default(),
+                &mut user_tok,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        revoke_user("rev-in", "ALICE@example.com");
+        timeout(Duration::from_secs(1), relay_task)
+            .await
+            .expect("relay must stop after user removal")
+            .unwrap()
+            .unwrap();
+
+        let mut in_tok = subscribe_revocation("rev-in-2", "bob@example.com");
+        let activity2 = Activity::new();
+        let relay_task2 = tokio::spawn(async move {
+            relay_policy_revokable(
+                std::future::pending(),
+                std::future::pending(),
+                &activity2,
+                crate::policy::PolicySettings::default(),
+                &mut in_tok,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        revoke_inbound("rev-in-2");
+        timeout(Duration::from_secs(1), relay_task2)
+            .await
+            .expect("relay must stop after inbound removal")
+            .unwrap()
+            .unwrap();
     }
 }
