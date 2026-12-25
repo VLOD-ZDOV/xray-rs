@@ -32,6 +32,7 @@ pub struct Config {
     pub metrics_listen: Option<SocketAddr>,
     pub api_tag: Option<String>,
     pub env: HashMap<String, String>,
+    pub geodata: Option<crate::geodata_updater::GeodataConfig>,
 }
 
 pub static ENV_TABLE: std::sync::LazyLock<std::sync::RwLock<HashMap<String, String>>> =
@@ -70,6 +71,7 @@ pub enum InboundProtocol {
     Hysteria,
     Wireguard,
     Masque,
+    Tun,
 }
 
 impl InboundProtocol {
@@ -85,6 +87,7 @@ impl InboundProtocol {
             Self::Hysteria => "hysteria",
             Self::Wireguard => "wireguard",
             Self::Masque => "masque",
+            Self::Tun => "tun",
         }
     }
 }
@@ -289,6 +292,7 @@ pub struct Inbound {
     pub quic_params: Option<xray_config::QuicParamsSettings>,
     pub wireguard: Option<Arc<xray_wireguard::ServerConfig>>,
     pub masque: Option<Arc<crate::masque_inbound::MasqueServerConfig>>,
+    pub tun: Option<crate::tun_inbound::TunSettings>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -743,26 +747,15 @@ fn normalize_sections(root: &mut Value) {
     }
 }
 
-fn validate_geodata(geo: &Value) -> Result<(), String> {
-    let cron = geo.get("cron").and_then(Value::as_str);
-    if let Some(cron) = cron {
-        if !cron.is_empty() {
-            let fields: Vec<&str> = cron.split_whitespace().collect();
-            let is_predefined = matches!(
-                cron,
-                "@yearly"
-                    | "@annually"
-                    | "@monthly"
-                    | "@weekly"
-                    | "@daily"
-                    | "@midnight"
-                    | "@hourly"
-            );
-            if !is_predefined && fields.len() != 5 {
-                return Err("failed to build geodata configuration: invalid geodata cron".into());
-            }
-        }
+fn parse_geodata(geo: &Value) -> Result<crate::geodata_updater::GeodataConfig, String> {
+    let cron = geo.get("cron").and_then(Value::as_str).unwrap_or("");
+    if !cron.is_empty() {
+        crate::geodata_updater::CronSchedule::parse(cron).map_err(|_| {
+            "failed to build geodata configuration: invalid geodata cron".to_string()
+        })?;
     }
+    let outbound = str_field(geo, "outbound").to_owned();
+    let mut parsed_assets = Vec::new();
     if let Some(assets) = geo.get("assets").and_then(Value::as_array) {
         for asset in assets {
             let url = str_field(asset, "url");
@@ -774,8 +767,12 @@ fn validate_geodata(geo: &Value) -> Result<(), String> {
             if host.is_empty() {
                 return Err(format!("failed to build geodata configuration: invalid geodata asset url: {url}: scheme must be https"));
             }
+            parsed_assets.push(crate::geodata_updater::GeodataAsset {
+                url: url.to_owned(),
+                file: str_field(asset, "file").to_owned(),
+            });
         }
-        if cron.is_some_and(|c| !c.is_empty()) {
+        if !cron.is_empty() {
             if assets.len() > 100 {
                 return Err(
                     "failed to build geodata configuration: geodata supports at most 100 assets"
@@ -790,7 +787,11 @@ fn validate_geodata(geo: &Value) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(crate::geodata_updater::GeodataConfig {
+        cron: cron.to_owned(),
+        outbound,
+        assets: parsed_assets,
+    })
 }
 
 /// `version.min` / `version.max` against the Xray version this core stands in for.
@@ -1020,11 +1021,10 @@ fn parse_value(root: Value) -> Result<Config, String> {
             return Err("The feature Global transport config has been removed and migrated to streamSettings in inbounds and outbounds. Please update your config(s) according to release note and documentation.".into());
         }
     }
-    if let Some(geo) = root.get("geodata") {
-        if !geo.is_null() && geo.as_object().is_some() {
-            validate_geodata(geo)?;
-        }
-    }
+    let geodata = match root.get("geodata") {
+        Some(geo) if !geo.is_null() && geo.as_object().is_some() => Some(parse_geodata(geo)?),
+        _ => None,
+    };
     check_version(&root)?;
     for key in ["inbounds", "outbounds"] {
         match root.get(key) {
@@ -1238,6 +1238,7 @@ fn parse_value(root: Value) -> Result<Config, String> {
         observatory,
         metrics_listen: crate::metrics::parse(&root)?.and_then(|m| m.listen),
         api_tag: api_tag.map(str::to_owned),
+        geodata,
         api_services: root
             .get("api")
             .map(|api| array(api, "services"))
@@ -1426,6 +1427,45 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
         "shadowsocks" => InboundProtocol::Shadowsocks,
         "dokodemo-door" | "dokodemo" | "tunnel" => InboundProtocol::Dokodemo,
         "hysteria" => InboundProtocol::Hysteria,
+        "tun" => {
+            let tun_cfg = crate::tun_inbound::parse(&tag, item)?;
+            let sniffing = parse_sniffing(item.get("sniffing").unwrap_or(&Value::Null), &tag)?;
+            let user_level = tun_cfg.user_level;
+            return Ok(Some(Inbound {
+                tag,
+                listen: String::new(),
+                port: 0,
+                protocol: InboundProtocol::Tun,
+                users: Vec::new(),
+                shadowsocks_users: Vec::new(),
+                shadowsocks_top_method: None,
+                shadowsocks_top_password: None,
+                fallbacks: Vec::new(),
+                socks_auth: xray_proxy::inbound::SocksInboundAuth::NoAuth,
+                user_level,
+                udp: true,
+                sniffing,
+                dokodemo: None,
+                http_obfs: None,
+                tls: None,
+                reality: None,
+                transport: InboundTransport::Tcp,
+                accept_proxy_protocol: crate::proxy_proto::ProxyProtocolAccept::None,
+                tcp_masks: None,
+                hysteria_users: Vec::new(),
+                hysteria_salamander: None,
+                hysteria_gecko: None,
+                hysteria_udp_idle_timeout: None,
+                hysteria_masq: None,
+                has_udphop: false,
+                vless_encryption: None,
+                sockopt: None,
+                quic_params: None,
+                wireguard: None,
+                masque: None,
+                tun: Some(tun_cfg),
+            }));
+        }
         "wireguard" => {
             let wg_cfg = crate::wg_inbound::parse(&tag, item)?;
             let port = parse_port(item.get("port")).unwrap_or(wg_cfg.listen_addr.port());
@@ -1479,6 +1519,7 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
                 quic_params: None,
                 wireguard: Some(Arc::new(wg_cfg)),
                 masque: None,
+                tun: None,
             }));
         }
         "masque" => {
@@ -1544,6 +1585,7 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
                 quic_params,
                 wireguard: None,
                 masque: Some(Arc::new(masque_cfg)),
+                tun: None,
             }));
         }
         other => return Err(format!("unknown config id: {other}")),
@@ -2240,6 +2282,7 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
         quic_params,
         wireguard: None,
         masque: None,
+        tun: None,
     }))
 }
 
@@ -4316,7 +4359,7 @@ fn parse_port_spec(value: &Value) -> Result<Vec<u16>, String> {
 }
 
 /// Where geoip.dat/geosite.dat live; the parser also adds the binary's directory.
-fn asset_dirs() -> Vec<PathBuf> {
+pub(crate) fn asset_dirs() -> Vec<PathBuf> {
     get_env("XRAY_LOCATION_ASSET")
         .map(PathBuf::from)
         .into_iter()

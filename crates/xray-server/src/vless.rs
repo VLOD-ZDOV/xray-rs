@@ -1271,20 +1271,46 @@ where
                 )
                 .await
             } else {
-                let target = Box::pin(outbound::connect(
+                let mut target = Box::pin(outbound::connect(
                     &ctx.router,
                     &decision,
                     &request.host,
                     request.port,
                 ))
                 .await?;
-                let (mut target_r, mut target_w) = tokio::io::split(target);
-                target_w.write_all(&early).await?;
+                target.write_all(&early).await?;
                 traffic.up(early.len());
                 drop(early);
                 stream.write_all(&[request.version, 0]).await?;
                 stream.flush().await?;
 
+                #[cfg(target_os = "linux")]
+                if user_policy.speed_limit_bytes_per_sec == 0 {
+                    let in_tcp = (&stream as &dyn std::any::Any)
+                        .downcast_ref::<MaybeEncrypted<DirectIoWrapper<tokio::net::TcpStream>>>()
+                        .and_then(|m| match m {
+                            MaybeEncrypted::Plain(w) => Some(&w.inner),
+                            MaybeEncrypted::Encrypted(_) => None,
+                        });
+                    let out_tcp = target.as_any().downcast_ref::<tokio::net::TcpStream>();
+                    if let (Some(in_tcp), Some(out_tcp)) = (in_tcp, out_tcp) {
+                        let activity = Activity::new();
+                        return relay_policy_revokable(
+                            crate::splice::splice_half(in_tcp, out_tcp, &activity, |n| {
+                                traffic.up(n)
+                            }),
+                            crate::splice::splice_half(out_tcp, in_tcp, &activity, |n| {
+                                traffic.down(n)
+                            }),
+                            &activity,
+                            user_policy,
+                            &mut revoked,
+                        )
+                        .await;
+                    }
+                }
+
+                let (mut target_r, mut target_w) = tokio::io::split(target);
                 let (mut uplink, mut downlink) = tokio::io::split(stream);
                 let activity = Activity::new();
                 relay_policy_revokable(

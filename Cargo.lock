@@ -3401,6 +3401,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "libmimalloc-sys",
+ "md-5",
  "mimalloc",
  "ml-dsa",
  "nix",

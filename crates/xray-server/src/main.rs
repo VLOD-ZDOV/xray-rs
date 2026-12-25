@@ -15,6 +15,7 @@ mod drain;
 mod fakedns;
 mod fallback;
 mod finalmask;
+mod geodata_updater;
 mod grpc;
 mod http_obfs;
 mod http_outbound;
@@ -52,6 +53,8 @@ mod tcp_mask;
 mod tproxy_udp;
 mod trojan;
 mod trojan_outbound;
+mod tun_inbound;
+mod turn_mask;
 mod vless;
 mod vless_outbound;
 mod vmess;
@@ -486,6 +489,13 @@ async fn run(config: Config, tls: Vec<Option<TlsAcceptors>>) -> Result<(), Strin
     if let Some(obs) = config.observatory.clone() {
         obs.start(router.clone());
     }
+    if let Some(geo) = config.geodata {
+        let dir = config::asset_dirs()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from("."));
+        geodata_updater::start(geo, dir);
+    }
     metrics::init(config.observatory.clone());
     if let Some(addr) = config.metrics_listen {
         metrics::listen(addr).await?;
@@ -631,6 +641,9 @@ pub(crate) fn select_inbound_handler(
         (InboundProtocol::Masque, _) => {
             unreachable!("masque is handled above")
         }
+        (InboundProtocol::Tun, _) => {
+            unreachable!("tun is handled above")
+        }
         (_, InboundTransport::Xdrive(_)) => {
             unreachable!("xdrive is handled above")
         }
@@ -706,6 +719,12 @@ pub(crate) async fn start_inbound(
 
     if inbound.protocol == InboundProtocol::Masque {
         let abort = masque_inbound::start(inbound, ctx.clone(), router).await?;
+        return Ok((ctx, Some(abort), None));
+    }
+
+    if inbound.protocol == InboundProtocol::Tun {
+        let settings = inbound.tun.clone().unwrap_or_default();
+        let abort = tun_inbound::start(inbound, settings, router).await?;
         return Ok((ctx, Some(abort), None));
     }
 
@@ -2677,7 +2696,7 @@ pub(crate) fn build_rustls_server_config(
     Ok(config)
 }
 
-fn tls_acceptors(
+pub(crate) fn tls_acceptors(
     settings: &TlsSettings,
     is_xhttp: bool,
     is_grpc: bool,

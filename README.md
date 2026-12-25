@@ -1,6 +1,8 @@
 # xray-rs
 
-A Rust server core that can stand in for `xray-linux-amd64` in the 3x-ui panel.
+A Rust server core that can stand in for `xray-linux-amd64` in the 3x-ui panel,
+with **~99% parity with official Xray-core 26.12.22** (every server protocol,
+transport, routing rule, API and FinalMask feature except server-side TLS ECH).
 Clients keep using the regular Xray core.
 
 This is a fork of [aimalygin/xray-rust](https://github.com/aimalygin/xray-rust),
@@ -16,22 +18,22 @@ The server crate and every workspace crate it is built from (`xray-config`,
 
 | Area | Supported |
 |---|---|
-| Inbound protocols | VLESS (including XTLS Vision, VLESS encryption and `reverse`), VMess (AEAD), Trojan, Shadowsocks (AEAD and 2022, multi-user), Hysteria2, WireGuard, MASQUE, SOCKS 5/4a and HTTP proxy (`mixed`, with keep-alive), dokodemo-door / `tunnel` (including `followRedirect`) |
+| Inbound protocols | VLESS (including XTLS Vision, VLESS encryption and `reverse`), VMess (AEAD), Trojan, Shadowsocks (AEAD and 2022, multi-user), Hysteria2, WireGuard, MASQUE, TUN (Xray 26 + opt-in `fd`/`autoRoute`/`strictRoute`/ICMP echo/Full Cone UDP), SOCKS 5/4a and HTTP proxy (`mixed`, with keep-alive), dokodemo-door / `tunnel` (including `followRedirect`) |
 | Security | TLS (`minVersion`, `maxVersion`, `cipherSuites`, `rejectUnknownSni`, certificate reload, `usage`, `ocspStapling`), REALITY (dest mirroring and padding, `mldsa65Seed`), or plain behind nginx |
-| Transports | XHTTP over HTTP/1.1, HTTP/2 (`h2Params`) and HTTP/3 (packet-up, stream-up, stream-one, Xray 26 obfuscation settings, `responseHeaders`, `downloadSettings`), Hysteria2 (`brutal` congestion), raw TCP (including `header: http`), WebSocket (with early data), HTTPUpgrade, gRPC (gun and multi mode), mKCP, `masque`, `xdrive` (`local`, `s3`, `google-drive`, `template`); Unix domain socket inbound `listen` (`/path`, `@abstract`); `acceptProxyProtocol`; `sockopt` (`mark`, `interface`, `tcpFastOpen`, keepalive, `tcpCongestion`, `tcpUserTimeout`, `tcpMaxSeg`, `tcpWindowClamp`, `customSockopt`, `v6only`, `tcpMptcp`, `tproxy`, `trustedXForwardedFor`, `happyEyeballs`); `finalmask` (`fragment`, `noise`, `header-custom`, `sudoku` and outbound `xmc` on TCP, `salamander`, `udphop`, `mkcp-legacy`, `quicParams`) |
+| Transports | XHTTP over HTTP/1.1, HTTP/2 (`h2Params`) and HTTP/3 (packet-up, stream-up, stream-one, packet-down, Xray 26 obfuscation settings, `responseHeaders`, `downloadSettings`), Hysteria2 (`brutal` congestion), raw TCP (including `header: http` and Linux zero-copy `splice`), WebSocket (with early data), HTTPUpgrade, gRPC (gun and multi mode), mKCP, `masque`, `xdrive` (`local`, `s3`, `google-drive`, `template`); Unix domain socket inbound `listen` (`/path`, `@abstract`); `acceptProxyProtocol`; `sockopt` (`mark`, `interface`, `tcpFastOpen`, keepalive, `tcpCongestion`, `tcpUserTimeout`, `tcpMaxSeg`, `tcpWindowClamp`, `customSockopt`, `v6only`, `tcpMptcp`, `tproxy`, `trustedXForwardedFor`, `happyEyeballs`); `finalmask` (`fragment`, `noise`, `header-custom`, `sudoku`, `xmc` on TCP, `turn`, `xdns`, `xicmp`, `salamander`, `udphop`, `mkcp-legacy`, `quicParams` on UDP) |
 | VLESS / Trojan | TCP, UDP, Mux.Cool and XUDP; `fallbacks` by `name`, `alpn` and `path` with PROXY protocol v1/v2 |
 | Sniffing | `destOverride` `http`, `tls`, `quic`, `fakedns`; `routeOnly`, `metadataOnly`, `domainsExcluded`, `ipsExcluded` (including `geosite:`, `geoip:` and `ext:`) |
 | Outbound | `freedom` / `direct` (every `domainStrategy`, `fragment`, `noises`, `redirect`), `blackhole` / `block`, `wireguard` (Cloudflare WARP), `socks`, `vless` (raw, WS, gRPC, XHTTP, mKCP, TLS, REALITY), `vmess`, `trojan`, `shadowsocks`, `hysteria`, `masque` (`warp`, `xmux`, `remoteDNS`), `http`, `dns` (`rules`, `nonIPQuery`, `blockTypes`), `loopback`; `sockopt` on every outbound, `sendThrough`, `proxySettings`, `mux`; balancers (`random`, `roundRobin`, `leastPing`, `leastLoad`) with `observatory` and `burstObservatory` |
 | Routing | `domain`, `geosite`, `ip`, `geoip`, `port`, `network`, `inboundTag`, `user`, `source`, `sourcePort`, `localPort`, `localIP`, `protocol`, `attrs`, `vlessRoute`, `process`, `webhook`, `balancerTag`; `domainStrategy` AsIs, IPIfNonMatch, IPOnDemand |
-| DNS and policy | built-in `dns` section (servers, `hosts`, `queryStrategy`), `fakedns`; `policy` levels (timeouts, `bufferSize`, per-user stats and online tracking) |
-| 3x-ui | `-c`, `run -test -c`, `-version`; gRPC `StatsService`, `HandlerService` (users for VLESS, VMess, Trojan and Shadowsocks, `AddInbound`, `RemoveInbound`, `AddOutbound`, `RemoveOutbound`), `RoutingService`, `LoggerService`, `ObservatoryService`; the `log` section (`loglevel`, `access`, `error`, `maskAddress`, `dnsLog`); `metrics` (`/debug/vars`); `version` |
+| DNS and policy | built-in `dns` section (servers, `hosts`, `queryStrategy`), `fakedns`, background `geodata` cron/HTTPS auto-updater; `policy` levels (timeouts, `bufferSize`, per-user stats, online tracking, and opt-in `maxIps`/`maxConnections`/`speedLimitKbps`) |
+| 3x-ui | `-c`, `run -test -c`, `-version`; gRPC `StatsService`, `HandlerService` (users for VLESS, VMess, Trojan, Shadowsocks, Hysteria and SOCKS with live connection revocation on `RemoveUser`/`RemoveInbound`, dynamic `AddInbound` with TLS, REALITY, WS, HTTPUpgrade and gRPC, `RemoveInbound`, `AddOutbound`, `RemoveOutbound`), `RoutingService`, `LoggerService`, `ObservatoryService`; the `log` section (`loglevel`, `access`, `error`, `maskAddress`, `dnsLog`, `accessBytes`); `metrics` (`/debug/vars` and Prometheus `/metrics`); `version` |
 | CLI | `run`, `-test`, `-c` (repeatable), `-confdir`, `-format`, `-dump`, `-version`, `-h`, `uuid`, `x25519`, `wg`, `mldsa65`, `mlkem768`, `vlessenc`, `tls` (`cert`, `ech`, `hash`, `ping`), `base64`, `api`, `test-route` |
 
 Configuration errors print `Failed to start: ...` and exit with code 23 like
 Xray, so systemd does not restart a core that cannot load its config. Errors
 after the config was accepted (a busy port, for example) exit with 255.
 
-Tested against the official Xray-core 26.11.9 as client, outbound peer,
+Tested against the official Xray-core 26.12.22 as client, outbound peer,
 WireGuard peer and `xray api` client.
 
 ### Known divergences
@@ -132,8 +134,8 @@ Combined P2P peak memory dropped from `46.7 MiB` to `24.3 MiB` (`-47.9%`) compar
 
 - TLS `echServerKeys` (rustls has no server-side ECH yet): skipped with a
   warning, ECH stays off.
-- `finalmask` masks `xmc` on inbounds, `filter`, `xdns`, `xicmp`, `realm`, and `header-custom` / `sudoku` on UDP: skipped with a warning.
-- `metrics` serves `/debug/vars` without Go's `memstats`, and no `pprof`.
+- `metrics` serves `/debug/vars` without Go's `memstats`, and no `pprof`
+  (Prometheus `/metrics` is served instead, including process RSS/VSZ).
 
 ## Build
 

@@ -493,6 +493,197 @@ fn validate_filter_mask(mask: &Value, at: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates Xray-core v26.12.22 `turn` UDP finalmask settings (`transport_finalmask.go`).
+fn validate_turn_mask(mask: &Value, at: &str) -> Result<(), String> {
+    let settings = mask.get("settings").unwrap_or(&Value::Null);
+    let Some(obj) = settings.as_object() else {
+        return Err(format!("{at}: turn settings must be an object"));
+    };
+    let Some(servers) = obj.get("servers").and_then(Value::as_array) else {
+        return Err(format!("{at}: turn \"servers\" cannot be empty"));
+    };
+    if servers.is_empty() {
+        return Err(format!("{at}: turn \"servers\" cannot be empty"));
+    }
+    for entry in servers {
+        let Some(s) = entry.as_object() else {
+            return Err(format!("{at}: empty entry in \"servers\""));
+        };
+        let server = s.get("server").and_then(Value::as_str).unwrap_or("").trim();
+        let user = s.get("username").and_then(Value::as_str).unwrap_or("");
+        let pass = s.get("password").and_then(Value::as_str).unwrap_or("");
+        if server.is_empty() {
+            return Err(format!("{at}: invalid \"servers\" entry: empty server"));
+        }
+        if user.is_empty() || pass.is_empty() {
+            return Err(format!(
+                "{at}: \"username\" and \"password\" are required for {server}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parses outbound `streamSettings.finalmask.udp` masks supported on plain UDP
+/// sockets (`header-custom`, `sudoku`, `xdns`, `xicmp`, `salamander`) into
+/// `xray_transport`'s `HysteriaCarrierConfig` for `MaskedUdpSocket`.
+pub fn parse_direct_udp_masks(
+    stream: &Value,
+) -> Result<Option<Arc<xray_transport::hysteria::HysteriaCarrierConfig>>, String> {
+    let Some(udp) = stream.pointer("/finalmask/udp").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let supported: Vec<&Value> = udp
+        .iter()
+        .filter(|m| {
+            let kind = m
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            matches!(
+                kind.as_str(),
+                "header-custom" | "sudoku" | "xdns" | "xicmp" | "salamander"
+            )
+        })
+        .collect();
+    if supported.is_empty() {
+        return Ok(None);
+    }
+    let synth = serde_json::json!({"outbounds": [{
+        "protocol": "freedom",
+        "streamSettings": {"network": "raw", "finalmask": {"udp": supported}},
+    }]});
+    let parsed = xray_config::parse_xray_json(&synth.to_string()).map_err(|e| e.to_string())?;
+    let Some(outbound) = parsed.config.outbounds.first() else {
+        return Ok(None);
+    };
+    let ss = &outbound.stream;
+    let salamander_password = ss
+        .udp_salamander
+        .as_ref()
+        .map(|s| Arc::new(s.password.clone()));
+    let gecko = ss.udp_salamander.as_ref().and_then(|s| {
+        s.gecko_packet_size.and_then(|size| {
+            let min = u16::try_from(size.from).ok()?;
+            let max = u16::try_from(size.to).ok()?;
+            xray_transport::hysteria::GeckoPacketSize::new(min, max)
+        })
+    });
+    let header_custom = ss.udp_header_custom.as_ref().map(|h| {
+        let items = |src: &[xray_config::HeaderCustomItem]| -> Vec<xray_transport::header_custom::CustomItem> {
+            fn expr(e: &xray_config::HeaderCustomExpr) -> xray_transport::header_custom::CustomExpr {
+                xray_transport::header_custom::CustomExpr {
+                    op: e.op.clone(),
+                    args: e
+                        .args
+                        .iter()
+                        .map(|a| match a {
+                            xray_config::HeaderCustomArg::Bytes(b) => {
+                                xray_transport::header_custom::CustomArg::Bytes(b.clone())
+                            }
+                            xray_config::HeaderCustomArg::U64(v) => {
+                                xray_transport::header_custom::CustomArg::U64(*v)
+                            }
+                            xray_config::HeaderCustomArg::Reuse(n) => {
+                                xray_transport::header_custom::CustomArg::Reuse(n.clone())
+                            }
+                            xray_config::HeaderCustomArg::Metadata(n) => {
+                                xray_transport::header_custom::CustomArg::Metadata(n.clone())
+                            }
+                            xray_config::HeaderCustomArg::Transform(inner) => {
+                                xray_transport::header_custom::CustomArg::Transform(expr(inner))
+                            }
+                        })
+                        .collect(),
+                }
+            }
+            src.iter()
+                .map(|i| xray_transport::header_custom::CustomItem {
+                    delay: i.delay,
+                    rand: i.rand,
+                    rand_range: (i.rand_range.0 as u8, i.rand_range.1 as u8),
+                    packet: i.packet.clone(),
+                    capture: i.capture.clone(),
+                    reuse: i.reuse.clone(),
+                    transform: i.transform.as_ref().map(expr),
+                })
+                .collect()
+        };
+        xray_transport::hysteria::HeaderCustomCarrier {
+            config: Arc::new(xray_transport::header_custom::HeaderCustomUdpConfig {
+                client: items(&h.client),
+                server: items(&h.server),
+                standalone: h.standalone,
+            }),
+            before_salamander: h.before_salamander,
+            before_noise: h.before_noise,
+        }
+    });
+    let sudoku = ss.udp_sudoku.as_ref().map(|s| {
+        let m = &s.mask;
+        xray_transport::hysteria::SudokuCarrier {
+            config: Arc::new(xray_transport::sudoku::SudokuConfig {
+                password: m.password.to_string(),
+                ascii: m.ascii.clone(),
+                custom_table: m.custom_table.clone(),
+                custom_tables: m.custom_tables.clone(),
+                padding_min: m.padding_min,
+                padding_max: m.padding_max,
+            }),
+            before_salamander: s.before_salamander,
+            before_noise: s.before_noise,
+            before_header_custom: s.before_header_custom,
+        }
+    });
+    let xdns = ss.udp_xdns.as_ref().map(|x| {
+        Arc::new(xray_transport::xdns::XdnsConfig {
+            domains: x
+                .domains
+                .iter()
+                .map(|d| xray_transport::xdns::XdnsDomain {
+                    name: d.name.clone(),
+                    len_limit: d.len_limit,
+                    label_limit: d.label_limit,
+                    types: d.types.clone(),
+                    edns0: d.edns0,
+                })
+                .collect(),
+            resolvers: x
+                .resolvers
+                .iter()
+                .map(|r| match r.protocol {
+                    xray_config::XdnsProtocol::Udp => {
+                        xray_transport::xdns::XdnsResolver::Udp(vec![r.address])
+                    }
+                    xray_config::XdnsProtocol::Tcp => {
+                        xray_transport::xdns::XdnsResolver::Tcp(vec![r.address])
+                    }
+                })
+                .collect(),
+            extra_poll: x.extra_poll,
+        })
+    });
+    let xicmp = ss.udp_xicmp.as_ref().map(|x| {
+        Arc::new(xray_transport::xicmp::XicmpConfig {
+            dgram: x.dgram,
+            ips: x.ips.clone(),
+        })
+    });
+    let masks = xray_transport::hysteria::HysteriaCarrierConfig {
+        salamander_password,
+        gecko,
+        header_custom,
+        sudoku,
+        xdns,
+        xicmp,
+        ..Default::default()
+    };
+    xray_transport::MaskedUdpSocket::validate(&masks)
+        .map_err(|e| format!("invalid finalmask.udp: {e}"))?;
+    Ok(Some(Arc::new(masks)))
+}
+
 pub fn validate_and_log_finalmask(outbound: &Value, tag: &str) -> Result<(), String> {
     let stream = outbound.get("streamSettings").unwrap_or(&Value::Null);
     validate_finalmask_quic_params(stream, tag)?;
@@ -520,8 +711,21 @@ pub fn validate_and_log_finalmask(outbound: &Value, tag: &str) -> Result<(), Str
             let mask_type = mask.get("type").and_then(Value::as_str).unwrap_or("");
             if mask_type.eq_ignore_ascii_case("filter") {
                 validate_filter_mask(mask, &format!("outbound {tag:?}"))?;
+            } else if mask_type.eq_ignore_ascii_case("turn") {
+                validate_turn_mask(mask, &format!("outbound {tag:?}"))?;
             }
-            if !mask_type.eq_ignore_ascii_case("noise") && !mask_type.eq_ignore_ascii_case("udphop")
+            if ![
+                "noise",
+                "udphop",
+                "turn",
+                "header-custom",
+                "sudoku",
+                "xdns",
+                "xicmp",
+                "salamander",
+            ]
+            .iter()
+            .any(|kind| mask_type.eq_ignore_ascii_case(kind))
             {
                 crate::log::warn!(
                     "outbound {tag:?}: streamSettings.finalmask.udp: mask type {mask_type:?} is not supported yet, ignored"

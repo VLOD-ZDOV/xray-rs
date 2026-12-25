@@ -33,8 +33,14 @@ use crate::vless_outbound::{VlessConeUdp, VlessUdpLink};
 use crate::vmess_outbound::{VmessConeUdp, VmessUdpLink};
 use crate::wg::{to_io, WgOutbound};
 
-pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any {
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
 pub async fn connect(
     router: &Router,
@@ -538,6 +544,8 @@ async fn connect_direct(
 /// UDP to one destination.
 pub enum UdpLink {
     Direct(UdpSocket),
+    Turn(crate::turn_mask::TurnUdpRelay),
+    Masked(xray_transport::MaskedUdpSocket),
     Wireguard(UdpSession),
     Masque(UdpSession),
     Socks(SocksUdp, SocketAddr),
@@ -585,7 +593,18 @@ impl UdpLink {
                         }
                     }
                 };
+                if let Some(turn) = &settings.turn_mask {
+                    let relay = crate::turn_mask::TurnUdpRelay::allocate(turn, target).await?;
+                    return Ok(Self::Turn(relay));
+                }
                 let socket = crate::sockopt::bind_udp(bind, settings.sockopt.as_deref())?;
+                if let Some(masks) = &settings.udp_masks {
+                    let std_sock = socket.into_std()?;
+                    let masked =
+                        xray_transport::MaskedUdpSocket::connect(std_sock, target, masks, None)
+                            .await?;
+                    return Ok(Self::Masked(masked));
+                }
                 socket.connect(target).await?;
                 send_udp_noises(&socket, &settings.noises, target).await?;
                 Ok(Self::Direct(socket))
@@ -644,6 +663,8 @@ impl UdpLink {
     pub async fn send(&self, data: &[u8]) -> io::Result<()> {
         match self {
             Self::Direct(socket) => socket.send(data).await.map(|_| ()),
+            Self::Turn(relay) => relay.send(data).await.map(|_| ()),
+            Self::Masked(masked) => masked.send(data).await,
             Self::Wireguard(session) | Self::Masque(session) => {
                 session.send(data).await.map_err(to_io)
             }
@@ -659,6 +680,8 @@ impl UdpLink {
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Direct(socket) => socket.recv(buf).await,
+            Self::Turn(relay) => relay.recv(buf).await,
+            Self::Masked(masked) => masked.recv(buf).await.map(|(n, _)| n),
             Self::Wireguard(session) | Self::Masque(session) => {
                 let packet = session.recv().await.map_err(to_io)?;
                 let n = packet.len().min(buf.len());

@@ -44,6 +44,7 @@ h3.workspace = true
 h3-quinn.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+md-5.workspace = true
 mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
 quinn.workspace = true
 quinn-proto.workspace = true

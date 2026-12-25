@@ -530,7 +530,7 @@ fn parse_u64_range(v: &Value) -> Result<(u64, u64), String> {
 /// 403 with sorted headers.
 pub const BLACKHOLE_HTTP_RESPONSE: &[u8] = b"HTTP/1.1 403 Forbidden\r\nCache-Control: max-age=3600, public\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct FreedomSettings {
     pub strategy: FreedomStrategy,
     pub redirect: Option<RedirectSetting>,
@@ -539,6 +539,22 @@ pub struct FreedomSettings {
     pub send_through: Option<SendThrough>,
     pub dialer_proxy: Option<String>,
     pub sockopt: Option<Arc<crate::config::SockoptSettings>>,
+    pub turn_mask: Option<Arc<crate::turn_mask::TurnMaskConfig>>,
+    pub udp_masks: Option<Arc<xray_transport::hysteria::HysteriaCarrierConfig>>,
+}
+
+impl PartialEq for FreedomSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.strategy == other.strategy
+            && self.redirect == other.redirect
+            && self.fragment == other.fragment
+            && self.noises == other.noises
+            && self.send_through == other.send_through
+            && self.dialer_proxy == other.dialer_proxy
+            && self.sockopt == other.sockopt
+            && self.turn_mask == other.turn_mask
+            && self.udp_masks.as_ref().map(Arc::as_ptr) == other.udp_masks.as_ref().map(Arc::as_ptr)
+    }
 }
 
 impl From<FreedomStrategy> for FreedomSettings {
@@ -551,6 +567,8 @@ impl From<FreedomStrategy> for FreedomSettings {
             send_through: None,
             dialer_proxy: None,
             sockopt: None,
+            turn_mask: None,
+            udp_masks: None,
         }
     }
 }
@@ -1863,6 +1881,8 @@ impl Router {
                     if noises.is_empty() {
                         noises = crate::finalmask::parse_finalmask_udp_noises(stream)?;
                     }
+                    let turn_mask = crate::turn_mask::parse_turn_mask(stream)?.map(Arc::new);
+                    let udp_masks = crate::finalmask::parse_direct_udp_masks(stream)?;
                     let send_through = parse_send_through(outbound.get("sendThrough"))?;
                     let dialer_proxy = parse_dialer_proxy(outbound, &tag)?;
                     let sockopt = crate::config::parse_sockopt(
@@ -1895,6 +1915,8 @@ impl Router {
                         send_through,
                         dialer_proxy,
                         sockopt,
+                        turn_mask,
+                        udp_masks,
                     };
                     if freedom_settings.dialer_proxy.is_some() {
                         if !array(settings, "finalRules").is_empty() {

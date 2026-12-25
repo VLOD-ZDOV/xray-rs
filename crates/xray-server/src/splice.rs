@@ -1,14 +1,13 @@
 //! Zero-copy stream relay using Linux `splice(2)`.
 
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
 
 #[cfg(target_os = "linux")]
 use std::future::poll_fn;
 #[cfg(target_os = "linux")]
 use std::io;
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::task::{ready, Poll};
 
@@ -140,7 +139,13 @@ pub async fn splice_half(
                 count(n);
                 activity.touch();
             }
-            Ok(None) => break Ok(()),
+            Ok(None) => {
+                let _ = nix::sys::socket::shutdown(
+                    to.as_fd().as_raw_fd(),
+                    nix::sys::socket::Shutdown::Write,
+                );
+                break Ok(());
+            }
             Err(e) => break Err(e),
         }
     };

@@ -546,13 +546,21 @@ pub struct IpOrDomainProto {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct TransportConfigProto {
+    #[prost(message, optional, tag = "2")]
+    pub settings: Option<TypedMessage>,
+    #[prost(string, tag = "3")]
+    pub protocol_name: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct StreamConfigProto {
     #[prost(string, tag = "5")]
     pub protocol_name: String,
     #[prost(string, tag = "3")]
     pub security_type: String,
     #[prost(message, repeated, tag = "2")]
-    pub transport_settings: Vec<TypedMessage>,
+    pub transport_settings: Vec<TransportConfigProto>,
     #[prost(message, repeated, tag = "4")]
     pub security_settings: Vec<TypedMessage>,
     #[prost(bytes = "bytes", optional, tag = "6")]
@@ -1041,6 +1049,7 @@ fn inbound_proxy_type_name(protocol: InboundProtocol) -> &'static str {
         InboundProtocol::Hysteria => "xray.proxy.hysteria.ServerConfig",
         InboundProtocol::Wireguard => "xray.proxy.wireguard.DeviceConfig",
         InboundProtocol::Masque => "xray.proxy.masque.ServerConfig",
+        InboundProtocol::Tun => "xray.proxy.tun.Config",
     }
 }
 
@@ -2361,6 +2370,391 @@ fn handle_stats_inner(stats: &crate::stats::Stats, method: &str, message: Bytes)
     }
 }
 
+#[derive(Clone, PartialEq, Message)]
+struct TlsCertificateProto {
+    #[prost(bytes = "vec", tag = "1")]
+    certificate: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    key: Vec<u8>,
+    #[prost(int32, tag = "3")]
+    usage: i32,
+    #[prost(uint64, tag = "4")]
+    ocsp_stapling: u64,
+    #[prost(string, tag = "5")]
+    certificate_path: String,
+    #[prost(string, tag = "6")]
+    key_path: String,
+    #[prost(bool, tag = "7")]
+    one_time_loading: bool,
+    #[prost(bool, tag = "8")]
+    build_chain: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TlsConfigProto {
+    #[prost(message, repeated, tag = "2")]
+    certificate: Vec<TlsCertificateProto>,
+    #[prost(string, tag = "3")]
+    server_name: String,
+    #[prost(string, repeated, tag = "4")]
+    next_protocol: Vec<String>,
+    #[prost(string, tag = "7")]
+    min_version: String,
+    #[prost(string, tag = "8")]
+    max_version: String,
+    #[prost(string, tag = "9")]
+    cipher_suites: String,
+    #[prost(bool, tag = "12")]
+    reject_unknown_sni: bool,
+    #[prost(string, repeated, tag = "19")]
+    curve_preferences: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RealityConfigProto {
+    #[prost(bool, tag = "1")]
+    show: bool,
+    #[prost(string, tag = "2")]
+    dest: String,
+    #[prost(uint64, tag = "4")]
+    xver: u64,
+    #[prost(string, repeated, tag = "5")]
+    server_names: Vec<String>,
+    #[prost(bytes = "vec", tag = "6")]
+    private_key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "7")]
+    min_client_ver: Vec<u8>,
+    #[prost(bytes = "vec", tag = "8")]
+    max_client_ver: Vec<u8>,
+    #[prost(uint64, tag = "9")]
+    max_time_diff: u64,
+    #[prost(bytes = "vec", repeated, tag = "10")]
+    short_ids: Vec<Vec<u8>>,
+    #[prost(bytes = "vec", tag = "11")]
+    mldsa65_seed: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct WsConfigProto {
+    #[prost(string, tag = "1")]
+    host: String,
+    #[prost(string, tag = "2")]
+    path: String,
+    #[prost(bool, tag = "4")]
+    accept_proxy_protocol: bool,
+    #[prost(uint32, tag = "6")]
+    heartbeat_period: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct HttpUpgradeConfigProto {
+    #[prost(string, tag = "1")]
+    host: String,
+    #[prost(string, tag = "2")]
+    path: String,
+    #[prost(bool, tag = "4")]
+    accept_proxy_protocol: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GrpcConfigProto {
+    #[prost(string, tag = "1")]
+    authority: String,
+    #[prost(string, tag = "2")]
+    service_name: String,
+    #[prost(bool, tag = "3")]
+    multi_mode: bool,
+}
+
+fn decode_add_inbound_stream(
+    stream: &StreamConfigProto,
+) -> Result<
+    (
+        crate::config::InboundTransport,
+        Option<crate::config::TlsSettings>,
+        Option<crate::config::RealityInboundSettings>,
+        crate::proxy_proto::ProxyProtocolAccept,
+    ),
+    String,
+> {
+    if stream
+        .socket_settings
+        .as_ref()
+        .is_some_and(|settings| !settings.is_empty())
+    {
+        return Err("AddInbound does not support sockopt yet".into());
+    }
+    if stream.address.is_some() || stream.port != 0 {
+        return Err("AddInbound does not support stream address or port".into());
+    }
+    if stream
+        .udp_masks
+        .iter()
+        .chain(stream.tcp_masks.iter())
+        .any(|mask| !mask.value.is_empty())
+    {
+        return Err("AddInbound does not support finalmask yet".into());
+    }
+    if stream
+        .quic_params
+        .as_ref()
+        .is_some_and(|params| !params.is_empty())
+    {
+        return Err("AddInbound does not support quicParams yet".into());
+    }
+
+    let mut accept_pp = crate::proxy_proto::ProxyProtocolAccept::None;
+    let proto_name = stream.protocol_name.to_ascii_lowercase();
+    let find_transport = |needle: &str| {
+        stream
+            .transport_settings
+            .iter()
+            .find(|t| t.protocol_name.eq_ignore_ascii_case(needle))
+            .or_else(|| stream.transport_settings.first())
+            .and_then(|t| t.settings.as_ref())
+    };
+    let transport = match proto_name.as_str() {
+        "" | "tcp" | "raw" => {
+            if stream
+                .transport_settings
+                .iter()
+                .any(|s| s.settings.as_ref().is_some_and(|m| !m.value.is_empty()))
+            {
+                return Err("AddInbound does not support custom TCP transport settings yet".into());
+            }
+            crate::config::InboundTransport::Tcp
+        }
+        "ws" | "websocket" => {
+            let mut ws = crate::ws::WsSettings {
+                path: "/".into(),
+                host: None,
+                heartbeat_period: None,
+            };
+            if let Some(typed) = find_transport("websocket").or_else(|| find_transport("ws")) {
+                let decoded = WsConfigProto::decode(typed.value.clone())
+                    .map_err(|e| format!("bad WebSocket settings: {e}"))?;
+                if !decoded.path.is_empty() {
+                    ws.path = decoded.path;
+                }
+                if !decoded.host.is_empty() {
+                    ws.host = Some(decoded.host);
+                }
+                if decoded.heartbeat_period > 0 {
+                    ws.heartbeat_period = Some(std::time::Duration::from_secs(u64::from(
+                        decoded.heartbeat_period,
+                    )));
+                }
+                if decoded.accept_proxy_protocol {
+                    accept_pp = crate::proxy_proto::ProxyProtocolAccept::Any;
+                }
+            }
+            crate::config::InboundTransport::Websocket(ws)
+        }
+        "httpupgrade" => {
+            let mut hu = crate::httpupgrade::HttpUpgradeSettings {
+                path: "/".into(),
+                host: None,
+            };
+            if let Some(typed) = find_transport("httpupgrade") {
+                let decoded = HttpUpgradeConfigProto::decode(typed.value.clone())
+                    .map_err(|e| format!("bad HTTPUpgrade settings: {e}"))?;
+                if !decoded.path.is_empty() {
+                    hu.path = decoded.path;
+                }
+                if !decoded.host.is_empty() {
+                    hu.host = Some(decoded.host);
+                }
+                if decoded.accept_proxy_protocol {
+                    accept_pp = crate::proxy_proto::ProxyProtocolAccept::Any;
+                }
+            }
+            crate::config::InboundTransport::HttpUpgrade(hu)
+        }
+        "grpc" => {
+            let mut grpc = crate::grpc::GrpcSettings {
+                service_name: "GunService".into(),
+                multi_mode: false,
+                authority: None,
+            };
+            if let Some(typed) = find_transport("grpc") {
+                let decoded = GrpcConfigProto::decode(typed.value.clone())
+                    .map_err(|e| format!("bad gRPC settings: {e}"))?;
+                if !decoded.service_name.is_empty() {
+                    grpc.service_name = decoded.service_name;
+                }
+                grpc.multi_mode = decoded.multi_mode;
+                if !decoded.authority.is_empty() {
+                    grpc.authority = Some(decoded.authority);
+                }
+            }
+            crate::config::InboundTransport::Grpc(grpc)
+        }
+        other => {
+            return Err(format!(
+                "AddInbound does not support transport {other:?} yet"
+            ));
+        }
+    };
+
+    let mut tls_settings = None;
+    let mut reality_settings = None;
+    let sec_type = stream.security_type.to_ascii_lowercase();
+    if sec_type.contains("tls") {
+        let sec_msg = stream
+            .security_settings
+            .iter()
+            .find(|s| s.r#type.to_ascii_lowercase().contains("tls"))
+            .or_else(|| stream.security_settings.first())
+            .ok_or("AddInbound TLS requires security_settings")?;
+        let decoded = TlsConfigProto::decode(sec_msg.value.clone())
+            .map_err(|e| format!("bad TLS settings: {e}"))?;
+        let mut certs = Vec::new();
+        for c in decoded.certificate {
+            let cert_pem = if !c.certificate.is_empty() {
+                c.certificate
+            } else if !c.certificate_path.is_empty() {
+                std::fs::read(&c.certificate_path)
+                    .map_err(|e| format!("failed to read cert {}: {e}", c.certificate_path))?
+            } else {
+                return Err("TLS certificate is empty".into());
+            };
+            let key_pem = if !c.key.is_empty() {
+                c.key
+            } else if !c.key_path.is_empty() {
+                std::fs::read(&c.key_path)
+                    .map_err(|e| format!("failed to read key {}: {e}", c.key_path))?
+            } else {
+                return Err("TLS private key is empty".into());
+            };
+            let usage = match c.usage {
+                1 => crate::config::CertUsage::Verify,
+                2 => crate::config::CertUsage::Issue,
+                _ => crate::config::CertUsage::Encipherment,
+            };
+            certs.push(crate::config::CertConfig {
+                cert_pem,
+                key_pem,
+                cert_file: (!c.certificate_path.is_empty()).then_some(c.certificate_path),
+                key_file: (!c.key_path.is_empty()).then_some(c.key_path),
+                usage,
+                ocsp_stapling: c.ocsp_stapling,
+                one_time_loading: c.one_time_loading,
+                build_chain: c.build_chain,
+            });
+        }
+        let first_cert = certs
+            .first()
+            .ok_or("AddInbound TLS requires at least one certificate")?;
+        let cipher_suites = if decoded.cipher_suites.is_empty() {
+            Vec::new()
+        } else {
+            decoded
+                .cipher_suites
+                .split(':')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        tls_settings = Some(crate::config::TlsSettings {
+            cert_pem: first_cert.cert_pem.clone(),
+            key_pem: first_cert.key_pem.clone(),
+            certificates: certs,
+            alpn: decoded.next_protocol,
+            reject_unknown_sni: decoded.reject_unknown_sni,
+            server_names: if decoded.server_name.is_empty() {
+                Vec::new()
+            } else {
+                vec![decoded.server_name]
+            },
+            min_version: (!decoded.min_version.is_empty()).then_some(decoded.min_version),
+            max_version: (!decoded.max_version.is_empty()).then_some(decoded.max_version),
+            cipher_suites,
+            curve_preferences: decoded.curve_preferences,
+            ech_server_keys: None,
+            ech_config_list: None,
+        });
+    } else if sec_type.contains("reality") {
+        let sec_msg = stream
+            .security_settings
+            .iter()
+            .find(|s| s.r#type.to_ascii_lowercase().contains("reality"))
+            .or_else(|| stream.security_settings.first())
+            .ok_or("AddInbound REALITY requires security_settings")?;
+        let decoded = RealityConfigProto::decode(sec_msg.value.clone())
+            .map_err(|e| format!("bad REALITY settings: {e}"))?;
+        let private_key: [u8; 32] = decoded
+            .private_key
+            .try_into()
+            .map_err(|_| "REALITY private_key must be 32 bytes".to_string())?;
+        let dest = if decoded.dest.starts_with('/') || decoded.dest.starts_with('@') {
+            crate::config::FallbackDest::Unix(decoded.dest)
+        } else {
+            let (host_str, port_str) = decoded
+                .dest
+                .rsplit_once(':')
+                .ok_or("REALITY dest must be host:port")?;
+            let host_str = host_str.trim_matches(|c| c == '[' || c == ']');
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| format!("invalid REALITY dest port {port_str:?}"))?;
+            let host = match host_str.parse::<std::net::IpAddr>() {
+                Ok(ip) => crate::vless::Host::Ip(ip),
+                Err(_) => crate::vless::Host::Domain(host_str.to_owned()),
+            };
+            crate::config::FallbackDest::Tcp(host, port)
+        };
+        let mut short_ids = Vec::new();
+        for sid in decoded.short_ids {
+            if sid.len() > 8 {
+                return Err("REALITY short_id exceeds 8 bytes".into());
+            }
+            let mut arr = [0u8; 8];
+            arr[..sid.len()].copy_from_slice(&sid);
+            short_ids.push(arr);
+        }
+        let parse_ver = |v: &[u8]| -> Option<[u8; 3]> {
+            if v.is_empty() {
+                None
+            } else {
+                let mut out = [0u8; 3];
+                let n = v.len().min(3);
+                out[..n].copy_from_slice(&v[..n]);
+                Some(out)
+            }
+        };
+        let mldsa65_seed = if decoded.mldsa65_seed.is_empty() {
+            None
+        } else {
+            Some(
+                decoded
+                    .mldsa65_seed
+                    .try_into()
+                    .map_err(|_| "REALITY mldsa65_seed must be 32 bytes".to_string())?,
+            )
+        };
+        reality_settings = Some(crate::config::RealityInboundSettings {
+            dest,
+            server_names: decoded.server_names,
+            private_key,
+            short_ids,
+            min_client_ver: parse_ver(&decoded.min_client_ver),
+            max_client_ver: parse_ver(&decoded.max_client_ver),
+            max_time_diff: decoded.max_time_diff,
+            xver: u8::try_from(decoded.xver).unwrap_or(0),
+            show: decoded.show,
+            alpn: Vec::new(),
+            mldsa65_seed,
+        });
+    } else if !sec_type.is_empty() || !stream.security_settings.is_empty() {
+        return Err(format!(
+            "AddInbound does not support security type {:?} yet",
+            stream.security_type
+        ));
+    }
+
+    Ok((transport, tls_settings, reality_settings, accept_pp))
+}
+
 /// The runtime protobuf carries one port (3x-ui always sends a single value).
 fn receiver_port(rec: &ReceiverConfig) -> Result<u16, String> {
     let ranges = rec
@@ -2604,64 +2998,20 @@ async fn handle_handler(
                     "AddInbound does not support receiveOriginalDestination yet",
                 );
             }
-            if let Some(stream) = &rec.stream_settings {
-                // The API only rebuilds plain TCP inbounds. Everything else
-                // lives in nested typed messages this server does not decode;
-                // dropping it silently would start a listener that differs
-                // from the panel. An error makes 3x-ui restart the core.
-                if !stream.security_type.is_empty()
-                    || !matches!(stream.protocol_name.as_str(), "" | "tcp" | "raw")
-                {
-                    return status(
-                        UNKNOWN,
-                        &format!(
-                            "AddInbound does not support this stream setting yet: {} {}",
-                            stream.protocol_name, stream.security_type
-                        ),
-                    );
-                }
-                if stream
-                    .transport_settings
-                    .iter()
-                    .any(|settings| !settings.value.is_empty())
-                {
-                    return status(
-                        UNKNOWN,
-                        "AddInbound does not support transport settings yet",
-                    );
-                }
-                if !stream.security_settings.is_empty() {
-                    return status(UNKNOWN, "AddInbound does not support security settings yet");
-                }
-                if stream
-                    .socket_settings
-                    .as_ref()
-                    .is_some_and(|settings| !settings.is_empty())
-                {
-                    return status(UNKNOWN, "AddInbound does not support sockopt yet");
-                }
-                if stream.address.is_some() || stream.port != 0 {
-                    return status(
-                        UNKNOWN,
-                        "AddInbound does not support stream address or port",
-                    );
-                }
-                if stream
-                    .udp_masks
-                    .iter()
-                    .chain(stream.tcp_masks.iter())
-                    .any(|mask| !mask.value.is_empty())
-                {
-                    return status(UNKNOWN, "AddInbound does not support finalmask yet");
-                }
-                if stream
-                    .quic_params
-                    .as_ref()
-                    .is_some_and(|params| !params.is_empty())
-                {
-                    return status(UNKNOWN, "AddInbound does not support quicParams yet");
-                }
-            }
+            let (transport, tls_settings, reality_settings, accept_proxy_protocol) =
+                if let Some(stream) = &rec.stream_settings {
+                    match decode_add_inbound_stream(stream) {
+                        Ok(parsed) => parsed,
+                        Err(e) => return status(UNKNOWN, &e),
+                    }
+                } else {
+                    (
+                        crate::config::InboundTransport::Tcp,
+                        None,
+                        None,
+                        crate::proxy_proto::ProxyProtocolAccept::None,
+                    )
+                };
             let port = match receiver_port(&rec) {
                 Ok(port) => port,
                 Err(e) => return status(UNKNOWN, &e),
@@ -2717,7 +3067,6 @@ async fn handle_handler(
                     return status(UNKNOWN, &e);
                 }
             }
-            let transport = crate::config::InboundTransport::Tcp;
             let protocol = match *proxy_name {
                 "trojan" => crate::config::InboundProtocol::Trojan,
                 "vmess" => crate::config::InboundProtocol::Vmess,
@@ -2807,6 +3156,16 @@ async fn handle_handler(
                     }
                 }
             }
+            let is_xhttp = matches!(transport, crate::config::InboundTransport::Xhttp(_));
+            let is_grpc = matches!(transport, crate::config::InboundTransport::Grpc(_));
+            let tls_acc = match tls_settings
+                .as_ref()
+                .map(|s| crate::tls_acceptors(s, is_xhttp, is_grpc))
+                .transpose()
+            {
+                Ok(acc) => acc,
+                Err(e) => return status(UNKNOWN, &e),
+            };
             let inbound = crate::config::Inbound {
                 tag: tag.clone(),
                 listen,
@@ -2823,10 +3182,10 @@ async fn handle_handler(
                 sniffing,
                 dokodemo: None,
                 http_obfs: None,
-                tls: None,
-                reality: None,
+                tls: tls_settings,
+                reality: reality_settings,
                 transport,
-                accept_proxy_protocol: crate::proxy_proto::ProxyProtocolAccept::None,
+                accept_proxy_protocol,
                 tcp_masks: None,
                 hysteria_users: Vec::new(),
                 hysteria_salamander: None,
@@ -2839,8 +3198,9 @@ async fn handle_handler(
                 quic_params: None,
                 wireguard: None,
                 masque: None,
+                tun: None,
             };
-            match crate::start_inbound(&inbound, None, inbound_manager.router().clone()).await {
+            match crate::start_inbound(&inbound, tls_acc, inbound_manager.router().clone()).await {
                 Ok((ctx, tcp_abort, udp_abort)) => {
                     inbound_manager
                         .router()
@@ -3247,6 +3607,91 @@ mod tests {
         assert!(check_inbound_proxy_settings("trojan", &trojan_fallback.into()).is_err());
 
         assert!(check_inbound_proxy_settings("socks", &empty).is_err());
+    }
+
+    #[test]
+    fn add_inbound_decodes_ws_grpc_httpupgrade_tls_and_reality() {
+        let ws_stream = StreamConfigProto {
+            protocol_name: "ws".into(),
+            transport_settings: vec![TransportConfigProto {
+                protocol_name: "websocket".into(),
+                settings: Some(TypedMessage {
+                    r#type: "xray.transport.internet.websocket.Config".into(),
+                    value: WsConfigProto {
+                        host: "example.com".into(),
+                        path: "/ws".into(),
+                        accept_proxy_protocol: true,
+                        heartbeat_period: 30,
+                    }
+                    .encode_to_vec()
+                    .into(),
+                }),
+            }],
+            ..Default::default()
+        };
+        let (tr, tls, reality, pp) = decode_add_inbound_stream(&ws_stream).unwrap();
+        assert!(tls.is_none() && reality.is_none());
+        assert_eq!(pp, crate::proxy_proto::ProxyProtocolAccept::Any);
+        match tr {
+            crate::config::InboundTransport::Websocket(ws) => {
+                assert_eq!(ws.path, "/ws");
+                assert_eq!(ws.host.as_deref(), Some("example.com"));
+                assert_eq!(
+                    ws.heartbeat_period,
+                    Some(std::time::Duration::from_secs(30))
+                );
+            }
+            other => panic!("expected websocket, got {other:?}"),
+        }
+
+        let reality_stream = StreamConfigProto {
+            protocol_name: "grpc".into(),
+            security_type: "xray.transport.internet.reality.Config".into(),
+            transport_settings: vec![TransportConfigProto {
+                protocol_name: "grpc".into(),
+                settings: Some(TypedMessage {
+                    r#type: "xray.transport.internet.grpc.Config".into(),
+                    value: GrpcConfigProto {
+                        authority: "grpc.example.com".into(),
+                        service_name: "MySvc".into(),
+                        multi_mode: true,
+                    }
+                    .encode_to_vec()
+                    .into(),
+                }),
+            }],
+            security_settings: vec![TypedMessage {
+                r#type: "xray.transport.internet.reality.Config".into(),
+                value: RealityConfigProto {
+                    show: false,
+                    dest: "example.com:443".into(),
+                    xver: 0,
+                    server_names: vec!["example.com".into()],
+                    private_key: vec![7u8; 32],
+                    min_client_ver: vec![1, 8, 0],
+                    max_client_ver: Vec::new(),
+                    max_time_diff: 60_000,
+                    short_ids: vec![vec![0xaa, 0xbb]],
+                    mldsa65_seed: Vec::new(),
+                }
+                .encode_to_vec()
+                .into(),
+            }],
+            ..Default::default()
+        };
+        let (tr, tls, reality, _) = decode_add_inbound_stream(&reality_stream).unwrap();
+        assert!(tls.is_none());
+        let reality = reality.expect("reality settings");
+        assert_eq!(reality.server_names, vec!["example.com"]);
+        assert_eq!(reality.private_key, [7u8; 32]);
+        assert_eq!(reality.min_client_ver, Some([1, 8, 0]));
+        match tr {
+            crate::config::InboundTransport::Grpc(g) => {
+                assert_eq!(g.service_name, "MySvc");
+                assert!(g.multi_mode);
+            }
+            other => panic!("expected grpc, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3930,6 +4375,7 @@ mod tests {
             quic_params: None,
             wireguard: None,
             masque: None,
+            tun: None,
         };
 
         inbound_manager.insert_initial("vless-in".into(), ctx.clone(), None, None, inbound);
