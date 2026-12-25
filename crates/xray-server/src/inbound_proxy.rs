@@ -137,7 +137,17 @@ where
         .as_ref()
         .map(|u| u.as_str().to_owned())
         .unwrap_or_default();
-    let _online = stats::get().connect(&email, level, peer.ip());
+    let _online = match stats::get().try_connect(&email, level, peer.ip()) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            crate::log::warn!(
+                "socks: rejected {} ({}): {reason}",
+                crate::log::mask(peer),
+                email
+            );
+            return Ok(());
+        }
+    };
 
     let req = tokio::time::timeout_at(deadline, parse_socks5_request_message(&mut stream))
         .await
@@ -216,15 +226,20 @@ async fn relay_udp(
     level: u32,
 ) -> io::Result<()> {
     let policy = crate::policy::for_level(level);
-    let mut buf = vec![0u8; 65535];
     let (first, client) = loop {
-        let (n, from) = timeout(policy.conn_idle, udp_relay.recv_from(&mut buf))
+        timeout(policy.conn_idle, udp_relay.readable())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle"))??;
+        let mut pooled = crate::vless::PooledBuffer::acquire(65535);
+        let (n, from) = match udp_relay.try_recv_from(&mut pooled.buf) {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        };
         if from.ip().to_canonical() != peer.ip().to_canonical() {
             continue;
         }
-        if let Ok(datagram) = parse_socks5_udp_datagram(&buf[..n]) {
+        if let Ok(datagram) = parse_socks5_udp_datagram(&pooled.buf[..n]) {
             break (datagram, from);
         }
     };
@@ -259,12 +274,20 @@ async fn relay_udp(
 
     let up = Box::pin(async {
         loop {
-            let (n, from) = udp_relay.recv_from(&mut buf).await?;
+            udp_relay.readable().await?;
+            let mut pooled = crate::vless::PooledBuffer::acquire(65535);
+            let (n, from) = match udp_relay.try_recv_from(&mut pooled.buf) {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            };
             if from != client {
                 continue;
             }
             activity.touch();
-            let Ok(datagram) = parse_socks5_udp_datagram(&buf[..n]) else {
+            let parsed = parse_socks5_udp_datagram(&pooled.buf[..n]);
+            drop(pooled);
+            let Ok(datagram) = parsed else {
                 continue;
             };
             let (host, port) = target_to_host_port(&datagram.target);
@@ -275,16 +298,17 @@ async fn relay_udp(
         }
     });
     let down = Box::pin(async {
-        let mut buf = vec![0u8; 65535];
         loop {
-            let (n, from) = cone.recv_from(&mut buf).await?;
+            let (pooled, n, from) = cone.recv_from_pooled().await?;
             activity.touch();
             let target = Target::new(
                 TargetAddr::Ip(from.ip()),
                 from.port(),
                 xray_routing::Network::Udp,
             );
-            if let Ok(wire) = encode_socks5_udp_datagram(&target, &buf[..n]) {
+            let encoded = encode_socks5_udp_datagram(&target, &pooled.buf[..n]);
+            drop(pooled);
+            if let Ok(wire) = encoded {
                 let _ = udp_relay.send_to(&wire, client).await;
                 traffic.down(n);
             }
@@ -429,7 +453,17 @@ where
             .as_ref()
             .map(|u| u.as_str().to_owned())
             .unwrap_or_default();
-        let _online = stats::get().connect(&email, level, peer.ip());
+        let _online = match stats::get().try_connect(&email, level, peer.ip()) {
+            Ok(guard) => guard,
+            Err(reason) => {
+                crate::log::warn!(
+                    "http: rejected {} ({}): {reason}",
+                    crate::log::mask(peer),
+                    email
+                );
+                return Ok(());
+            }
+        };
 
         if let Some(target) = head.connect_target() {
             let target = target.map_err(|e| {

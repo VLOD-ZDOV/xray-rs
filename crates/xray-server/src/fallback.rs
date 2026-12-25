@@ -346,7 +346,9 @@ pub(crate) async fn write_proxy_header_with_local<W: AsyncWrite + Unpin>(
                     hdr[4..8].copy_from_slice(&v4.ip().octets());
                     let local_v4 = match local_ip {
                         std::net::IpAddr::V4(ip) => ip,
-                        std::net::IpAddr::V6(_) => Ipv4Addr::LOCALHOST,
+                        std::net::IpAddr::V6(v6) => {
+                            v6.to_ipv4_mapped().unwrap_or(Ipv4Addr::LOCALHOST)
+                        }
                     };
                     hdr[8..12].copy_from_slice(&local_v4.octets());
                     hdr[12..14].copy_from_slice(&v4.port().to_be_bytes());

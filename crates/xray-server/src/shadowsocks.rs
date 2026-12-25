@@ -152,7 +152,17 @@ where
         .map(|u| (u.email.as_str(), u.level))
         .unwrap_or_default();
     let user_policy = crate::policy::for_level(level);
-    let _online = stats::get().connect(email, level, peer.ip());
+    let _online = match stats::get().try_connect(email, level, peer.ip()) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            crate::log::warn!(
+                "shadowsocks: rejected {} ({}): {reason}",
+                crate::log::mask(peer),
+                email
+            );
+            return Ok(());
+        }
+    };
 
     if early.is_empty() && (ctx.router.needs_sniff() || ctx.sniffing.enabled()) {
         read_first(&mut client_r, &mut early).await;
@@ -190,19 +200,21 @@ where
 
     let activity = Activity::new();
     crate::vless::relay_policy(
-        crate::vless::copy_buf(
+        crate::vless::copy_buf_limited(
             &mut client_r,
             &mut target_w,
             &activity,
             |n| traffic.up(n),
             user_policy.buffer_size,
+            user_policy.speed_limit_bytes_per_sec,
         ),
-        crate::vless::copy_buf(
+        crate::vless::copy_buf_limited(
             &mut target_r,
             &mut client_w,
             &activity,
             |n| traffic.down(n),
             user_policy.buffer_size,
+            user_policy.speed_limit_bytes_per_sec,
         ),
         &activity,
         user_policy,
@@ -257,6 +269,8 @@ async fn remove_session(sessions: &SessionsMap, key: SessionKey, id: u64) {
         sessions.remove(&key);
     }
 }
+
+const MAX_UDP_SESSIONS: usize = 4096;
 
 #[derive(Clone)]
 pub struct ShadowsocksUdpHandler {
@@ -364,6 +378,12 @@ impl ShadowsocksUdpHandler {
             }
             let (target, payload) = packet;
 
+            if sessions.len() >= MAX_UDP_SESSIONS {
+                crate::log::debug!(
+                    "shadowsocks 2022 udp: session limit ({MAX_UDP_SESSIONS}) reached, dropping {peer}"
+                );
+                continue;
+            }
             let (tx, rx) = mpsc::channel(128);
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             sessions.insert(key, UdpSessionEntry { id, tx });
@@ -513,20 +533,20 @@ impl ShadowsocksUdpHandler {
             Ok(())
         };
         let down = async {
-            let mut buf = vec![0u8; 65535];
             loop {
-                let (n, from) = cone.recv_from(&mut buf).await?;
+                let (pooled, n, from) = cone.recv_from_pooled().await?;
                 activity.touch();
                 let target = Target::new(
                     TargetAddr::Ip(from.ip()),
                     from.port(),
                     xray_routing::Network::Udp,
                 );
-                if let Ok(wire) = session_down
+                let encoded = session_down
                     .lock()
                     .await
-                    .encode_response(&target, &buf[..n])
-                {
+                    .encode_response(&target, &pooled.buf[..n]);
+                drop(pooled);
+                if let Ok(wire) = encoded {
                     let _ = self.socket.send_to(&wire, init.peer).await;
                     traffic.down(n);
                 }
@@ -592,6 +612,12 @@ impl ShadowsocksUdpHandler {
             }
             let (target, payload) = packet;
 
+            if sessions.len() >= MAX_UDP_SESSIONS {
+                crate::log::debug!(
+                    "shadowsocks udp: session limit ({MAX_UDP_SESSIONS}) reached, dropping {peer}"
+                );
+                continue;
+            }
             let (tx, rx) = mpsc::channel(128);
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             sessions.insert(key, UdpSessionEntry { id, tx });
@@ -698,16 +724,17 @@ impl ShadowsocksUdpHandler {
         };
         let down = async {
             let mut session = UdpSession::new(method.clone());
-            let mut buf = vec![0u8; 65535];
             loop {
-                let (n, from) = cone.recv_from(&mut buf).await?;
+                let (pooled, n, from) = cone.recv_from_pooled().await?;
                 activity.touch();
                 let target = Target::new(
                     TargetAddr::Ip(from.ip()),
                     from.port(),
                     xray_routing::Network::Udp,
                 );
-                if let Ok(wire) = session.encode(&target, &buf[..n]) {
+                let encoded = session.encode(&target, &pooled.buf[..n]);
+                drop(pooled);
+                if let Ok(wire) = encoded {
                     let _ = self.socket.send_to(&wire, peer).await;
                     traffic.down(n);
                 }

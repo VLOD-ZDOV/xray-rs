@@ -743,9 +743,9 @@ impl MasqueOutbound {
         client_cfg.transport_config(Arc::new(transport_cfg));
 
         let bind_addr: SocketAddr = if target_addr.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
+            SocketAddr::from(([0, 0, 0, 0], 0))
         } else {
-            "[::]:0".parse().unwrap()
+            SocketAddr::from(([0u16; 8], 0))
         };
         let mut endpoint = quinn::Endpoint::client(bind_addr)?;
         endpoint.set_default_client_config(client_cfg);

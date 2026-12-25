@@ -931,6 +931,50 @@ impl ConeUdp {
     }
 
     /// Next reply; `buf` receives the payload for the direct socket.
+    /// Receives one datagram into a thread-local pooled buffer so idle UDP
+    /// sessions hold zero 64 KiB heap buffers while waiting for replies.
+    pub async fn recv_from_pooled(
+        &self,
+    ) -> io::Result<(crate::vless::PooledBuffer, usize, SocketAddr)> {
+        match self {
+            Self::Direct { socket, .. } => loop {
+                socket.readable().await?;
+                let mut pooled = crate::vless::PooledBuffer::acquire(65535);
+                match socket.try_recv_from(&mut pooled.buf) {
+                    Ok((n, from)) => {
+                        let from = match from {
+                            SocketAddr::V6(v6) => v6
+                                .ip()
+                                .to_ipv4_mapped()
+                                .map_or(from, |v4| SocketAddr::new(IpAddr::V4(v4), v6.port())),
+                            other => other,
+                        };
+                        return Ok((pooled, n, from));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+            },
+            Self::Wireguard { rx, .. } | Self::Masque { rx, .. } => {
+                let (from, packet) = rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+                let mut pooled = crate::vless::PooledBuffer::acquire(packet.len());
+                let n = packet.len().min(pooled.buf.len());
+                pooled.buf[..n].copy_from_slice(&packet[..n]);
+                Ok((pooled, n, from))
+            }
+            _ => {
+                let mut pooled = crate::vless::PooledBuffer::acquire(65535);
+                let (n, from) = self.recv_from(&mut pooled.buf).await?;
+                Ok((pooled, n, from))
+            }
+        }
+    }
+
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self {
             Self::Direct { socket, .. } => {

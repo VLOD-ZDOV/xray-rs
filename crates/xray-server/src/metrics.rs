@@ -154,6 +154,31 @@ fn prometheus_metrics() -> String {
     }
     out.push('\n');
 
+    let (online_user_count, online_conn_count) = stats::get().online_summary();
+    out.push_str("# HELP xray_online_users Number of distinct online users\n");
+    out.push_str("# TYPE xray_online_users gauge\n");
+    out.push_str(&format!("xray_online_users {online_user_count}\n\n"));
+
+    out.push_str("# HELP xray_online_connections_total Total tracked active user connections\n");
+    out.push_str("# TYPE xray_online_connections_total gauge\n");
+    out.push_str(&format!(
+        "xray_online_connections_total {online_conn_count}\n\n"
+    ));
+
+    #[cfg(target_os = "linux")]
+    if let Some((vsize_bytes, rss_bytes)) = read_linux_process_memory() {
+        out.push_str("# HELP xray_process_resident_memory_bytes Resident memory size in bytes\n");
+        out.push_str("# TYPE xray_process_resident_memory_bytes gauge\n");
+        out.push_str(&format!(
+            "xray_process_resident_memory_bytes {rss_bytes}\n\n"
+        ));
+        out.push_str("# HELP xray_process_virtual_memory_bytes Virtual memory size in bytes\n");
+        out.push_str("# TYPE xray_process_virtual_memory_bytes gauge\n");
+        out.push_str(&format!(
+            "xray_process_virtual_memory_bytes {vsize_bytes}\n\n"
+        ));
+    }
+
     let online = stats::get().online_users();
     if !online.is_empty() {
         out.push_str("# HELP xray_user_online_connections Active connection count per user\n");
@@ -192,6 +217,25 @@ fn prometheus_metrics() -> String {
     }
 
     out
+}
+
+/// Reads process VmSize and VmRSS in bytes from `/proc/self/status` (page-size independent).
+#[cfg(target_os = "linux")]
+fn read_linux_process_memory() -> Option<(u64, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut vsize_kb = None;
+    let mut rss_kb = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmSize:") {
+            vsize_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss_kb = rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+        if vsize_kb.is_some() && rss_kb.is_some() {
+            break;
+        }
+    }
+    Some((vsize_kb?.saturating_mul(1024), rss_kb?.saturating_mul(1024)))
 }
 
 /// Xray's `/debug/vars`: Go's expvar `cmdline`, then `stats` split from the
@@ -485,5 +529,18 @@ mod tests {
             health_ping: None,
         };
         assert_eq!(outbound_status(&status)["alive"], true);
+    }
+
+    #[test]
+    fn prometheus_metrics_includes_online_summary_and_memory() {
+        let body = prometheus_metrics();
+        assert!(body.contains("xray_uptime_seconds "));
+        assert!(body.contains("xray_online_users "));
+        assert!(body.contains("xray_online_connections_total "));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(body.contains("xray_process_resident_memory_bytes "));
+            assert!(body.contains("xray_process_virtual_memory_bytes "));
+        }
     }
 }

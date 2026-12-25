@@ -1011,7 +1011,9 @@ impl RealityServer {
         // 3. Key schedule: derive handshake traffic secrets
         let hash_len = cipher.hash_len();
         let key_len = cipher.key_len();
-        let early_secret = hkdf_extract(cipher, &vec![0u8; hash_len], &vec![0u8; hash_len]);
+        const ZERO_HASH: [u8; 48] = [0u8; 48];
+        let zeros = &ZERO_HASH[..hash_len];
+        let early_secret = hkdf_extract(cipher, zeros, zeros);
         let derived_1 = derive_secret(cipher, &early_secret, "derived", &empty_hash(cipher));
         let handshake_secret = hkdf_extract(cipher, &derived_1, &shared_key);
 
@@ -1134,7 +1136,7 @@ impl RealityServer {
         // 9. Derive Application Traffic Secrets
         let transcript_hash_fin = transcript.current_hash();
         let derived_2 = derive_secret(cipher, &handshake_secret, "derived", &empty_hash(cipher));
-        let master_secret = hkdf_extract(cipher, &derived_2, &vec![0u8; hash_len]);
+        let master_secret = hkdf_extract(cipher, &derived_2, zeros);
 
         let client_app_secret =
             derive_secret(cipher, &master_secret, "c ap traffic", &transcript_hash_fin);

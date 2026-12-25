@@ -2323,26 +2323,30 @@ struct ManagedCa {
     ca_cert_der: Vec<u8>,
     ca_key_pem: String,
     build_chain: bool,
-    issued_cache: HashMap<String, Arc<rustls::sign::CertifiedKey>>,
+    issued_cache: HashMap<String, (Arc<rustls::sign::CertifiedKey>, u64)>,
+    next_seq: u64,
 }
 
 impl ManagedCa {
-    fn get_or_issue(
-        &mut self,
-        sni: &str,
+    fn get_cached(&self, key: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        self.issued_cache.get(key).map(|(cert, _)| cert.clone())
+    }
+
+    /// Generates and signs an end-entity certificate without holding the CA lock.
+    fn issue_unlocked(
+        ca_cert_der: &[u8],
+        ca_key_pem: &str,
+        build_chain: bool,
+        key: &str,
         provider: &rustls::crypto::CryptoProvider,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        let key = sni.to_ascii_lowercase();
-        if let Some(cached) = self.issued_cache.get(&key) {
-            return Some(cached.clone());
-        }
-        let ca_key = rcgen::KeyPair::from_pem(&self.ca_key_pem).ok()?;
-        let der = CertificateDer::from(self.ca_cert_der.clone());
+        let ca_key = rcgen::KeyPair::from_pem(ca_key_pem).ok()?;
+        let der = CertificateDer::from(ca_cert_der.to_vec());
         let issuer = rcgen::Issuer::from_ca_cert_der(&der, ca_key).ok()?;
-        let mut params = rcgen::CertificateParams::new(vec![key.clone()]).ok()?;
+        let mut params = rcgen::CertificateParams::new(vec![key.to_owned()]).ok()?;
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, &key);
+            .push(rcgen::DnType::CommonName, key);
         params.use_authority_key_identifier_extension = true;
         params
             .key_usages
@@ -2353,17 +2357,36 @@ impl ManagedCa {
         let ee_key = rcgen::KeyPair::generate().ok()?;
         let ee_cert = params.signed_by(&ee_key, &issuer).ok()?;
         let mut chain = vec![CertificateDer::from(ee_cert.der().to_vec())];
-        if self.build_chain {
+        if build_chain {
             chain.push(der);
         }
         let key_der = PrivateKeyDer::Pkcs8(ee_key.serialize_der().into());
         let signing_key = provider.key_provider.load_private_key(key_der).ok()?;
-        let certified = Arc::new(rustls::sign::CertifiedKey::new(chain, signing_key));
-        if self.issued_cache.len() >= MAX_ISSUED_CERT_CACHE {
-            self.issued_cache.clear();
+        Some(Arc::new(rustls::sign::CertifiedKey::new(
+            chain,
+            signing_key,
+        )))
+    }
+
+    fn insert_cached(
+        &mut self,
+        key: String,
+        certified: Arc<rustls::sign::CertifiedKey>,
+    ) -> Arc<rustls::sign::CertifiedKey> {
+        if let Some((existing, _)) = self.issued_cache.get(&key) {
+            return existing.clone();
         }
-        self.issued_cache.insert(key, certified.clone());
-        Some(certified)
+        // Evict the oldest 25% instead of clearing the entire cache at once.
+        if self.issued_cache.len() >= MAX_ISSUED_CERT_CACHE {
+            let mut seqs: Vec<u64> = self.issued_cache.values().map(|(_, s)| *s).collect();
+            seqs.sort_unstable();
+            let cutoff = seqs.get(seqs.len() / 4).copied().unwrap_or(u64::MAX);
+            self.issued_cache.retain(|_, (_, s)| *s > cutoff);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.issued_cache.insert(key, (certified.clone(), seq));
+        certified
     }
 }
 
@@ -2426,10 +2449,30 @@ impl rustls::server::ResolvesServerCert for SniCheckingResolver {
                 }
             }
             for ca_lock in &self.ca_certs {
-                if let Ok(mut ca) = ca_lock.write() {
-                    if let Some(cert) = ca.get_or_issue(sni, &self.provider) {
+                let ca_params = {
+                    let Ok(ca) = ca_lock.read() else {
+                        continue;
+                    };
+                    if let Some(cert) = ca.get_cached(sni) {
                         return Some(cert);
                     }
+                    (
+                        ca.ca_cert_der.clone(),
+                        ca.ca_key_pem.clone(),
+                        ca.build_chain,
+                    )
+                };
+                if let Some(cert) = ManagedCa::issue_unlocked(
+                    &ca_params.0,
+                    &ca_params.1,
+                    ca_params.2,
+                    sni,
+                    &self.provider,
+                ) {
+                    if let Ok(mut ca) = ca_lock.write() {
+                        return Some(ca.insert_cached(sni.clone(), cert));
+                    }
+                    return Some(cert);
                 }
             }
         }
@@ -2575,6 +2618,7 @@ pub(crate) fn build_rustls_server_config(
                     ca_key_pem: key_str.to_string(),
                     build_chain: cert_cfg.build_chain,
                     issued_cache: HashMap::new(),
+                    next_seq: 0,
                 }));
             }
             CertUsage::Verify => {

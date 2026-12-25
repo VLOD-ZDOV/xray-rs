@@ -27,7 +27,7 @@ use xray_transport::stream::{H3Congestion, H3QuicConfig};
 pub type Body = BoxBody<Bytes, io::Error>;
 pub type H3Stream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
-const PIPE_SIZE: usize = 256 * 1024;
+const PIPE_SIZE: usize = 64 * 1024;
 const SESSION_TTL: Duration = Duration::from_secs(30);
 /// Pre-authentication sessions kept per XHTTP inbound.
 const MAX_SESSIONS: usize = 4096;

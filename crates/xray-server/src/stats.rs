@@ -3,9 +3,10 @@
 //! `inbound>>>TAG>>>traffic>>>downlink`, `outbound>>>TAG>>>traffic>>>uplink`.
 
 use std::collections::{BTreeSet, HashMap};
+use std::io::Write as _;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -52,9 +53,9 @@ impl Policy {
 
 pub struct Stats {
     policy: Policy,
-    counters: Mutex<HashMap<String, Arc<AtomicI64>>>,
+    counters: RwLock<HashMap<String, Arc<AtomicI64>>>,
     online: Mutex<HashMap<String, HashMap<IpAddr, Online>>>,
-    known_users: Mutex<BTreeSet<String>>,
+    known_users: RwLock<BTreeSet<String>>,
     started: Instant,
 }
 
@@ -75,9 +76,9 @@ impl Stats {
     pub fn new(policy: Policy) -> Self {
         Self {
             policy,
-            counters: Mutex::new(HashMap::new()),
+            counters: RwLock::new(HashMap::new()),
             online: Mutex::new(HashMap::new()),
-            known_users: Mutex::new(BTreeSet::new()),
+            known_users: RwLock::new(BTreeSet::new()),
             started: Instant::now(),
         }
     }
@@ -86,8 +87,33 @@ impl Stats {
         self.started.elapsed().as_secs().min(u64::from(u32::MAX)) as u32
     }
 
-    fn counter(&self, name: String) -> Arc<AtomicI64> {
-        lock(&self.counters).entry(name).or_default().clone()
+    fn ensure_known_user(&self, email: &str) {
+        if email.is_empty() {
+            return;
+        }
+        if read_lock(&self.known_users).contains(email) {
+            return;
+        }
+        write_lock(&self.known_users).insert(email.to_owned());
+    }
+
+    /// Looks up or creates `"{kind}>>>{tag}>>>traffic>>>{dir}"` without heap
+    /// allocation or write lock on the hot path when the counter already exists.
+    fn counter_parts(&self, kind: &str, tag: &str, dir: &str) -> Arc<AtomicI64> {
+        const MID: &str = ">>>traffic>>>";
+        let needed = kind.len() + 3 + tag.len() + MID.len() + dir.len();
+        if needed <= 256 {
+            let mut stack = [0u8; 256];
+            let mut cursor = &mut stack[..];
+            if write!(cursor, "{kind}>>>{tag}{MID}{dir}").is_ok() {
+                let key = std::str::from_utf8(&stack[..needed]).unwrap_or("");
+                if let Some(existing) = read_lock(&self.counters).get(key) {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+        let name = format!("{kind}>>>{tag}{MID}{dir}");
+        write_lock(&self.counters).entry(name).or_default().clone()
     }
 
     /// Pre-registers user uplink and downlink traffic counters at zero.
@@ -95,23 +121,23 @@ impl Stats {
         if email.is_empty() {
             return;
         }
-        lock(&self.known_users).insert(email.to_string());
+        self.ensure_known_user(email);
         if !self.policy.enabled {
             return;
         }
         let user_policy = crate::policy::for_level(level);
         if user_policy.stats_user_uplink || self.policy.user_uplink {
-            self.counter(format!("user>>>{email}>>>traffic>>>uplink"));
+            self.counter_parts("user", email, "uplink");
         }
         if user_policy.stats_user_downlink || self.policy.user_downlink {
-            self.counter(format!("user>>>{email}>>>traffic>>>downlink"));
+            self.counter_parts("user", email, "downlink");
         }
     }
 
     /// Returns all known user emails (configured, online, or with counters).
     pub fn all_users(&self) -> Vec<String> {
-        let mut set = lock(&self.known_users).clone();
-        for key in lock(&self.counters).keys() {
+        let mut set = read_lock(&self.known_users).clone();
+        for key in read_lock(&self.counters).keys() {
             if let Some(rest) = key.strip_prefix("user>>>") {
                 if let Some(email) = rest.split(">>>").next() {
                     if !email.is_empty() {
@@ -140,10 +166,10 @@ impl Stats {
             return;
         }
         if up {
-            self.counter(format!("{kind}>>>{tag}>>>traffic>>>uplink"));
+            self.counter_parts(kind, tag, "uplink");
         }
         if down {
-            self.counter(format!("{kind}>>>{tag}>>>traffic>>>downlink"));
+            self.counter_parts(kind, tag, "downlink");
         }
     }
 
@@ -152,64 +178,40 @@ impl Stats {
         if !self.policy.enabled {
             return Traffic::default();
         }
-        if !email.is_empty() {
-            lock(&self.known_users).insert(email.to_string());
-        }
+        self.ensure_known_user(email);
         let p = self.policy;
         let user_policy = crate::policy::for_level(level);
         let mut traffic = Traffic::default();
-        let mut add = |enabled: bool, name: String, up: bool| {
-            if enabled {
-                let counter = self.counter(name);
-                if up {
-                    traffic.up.push(counter)
-                } else {
-                    traffic.down.push(counter)
-                }
-            }
-        };
         if !email.is_empty() {
-            add(
-                user_policy.stats_user_uplink || p.user_uplink,
-                format!("user>>>{email}>>>traffic>>>uplink"),
-                true,
-            );
-            add(
-                user_policy.stats_user_downlink || p.user_downlink,
-                format!("user>>>{email}>>>traffic>>>downlink"),
-                false,
-            );
+            if user_policy.stats_user_uplink || p.user_uplink {
+                traffic.push_up(self.counter_parts("user", email, "uplink"));
+            }
+            if user_policy.stats_user_downlink || p.user_downlink {
+                traffic.push_down(self.counter_parts("user", email, "downlink"));
+            }
         }
         if !inbound.is_empty() {
-            add(
-                p.inbound_uplink,
-                format!("inbound>>>{inbound}>>>traffic>>>uplink"),
-                true,
-            );
-            add(
-                p.inbound_downlink,
-                format!("inbound>>>{inbound}>>>traffic>>>downlink"),
-                false,
-            );
+            if p.inbound_uplink {
+                traffic.push_up(self.counter_parts("inbound", inbound, "uplink"));
+            }
+            if p.inbound_downlink {
+                traffic.push_down(self.counter_parts("inbound", inbound, "downlink"));
+            }
         }
         if !outbound.is_empty() {
-            add(
-                p.outbound_uplink,
-                format!("outbound>>>{outbound}>>>traffic>>>uplink"),
-                true,
-            );
-            add(
-                p.outbound_downlink,
-                format!("outbound>>>{outbound}>>>traffic>>>downlink"),
-                false,
-            );
+            if p.outbound_uplink {
+                traffic.push_up(self.counter_parts("outbound", outbound, "uplink"));
+            }
+            if p.outbound_downlink {
+                traffic.push_down(self.counter_parts("outbound", outbound, "downlink"));
+            }
         }
         traffic
     }
 
     /// `QueryStats`: every counter whose name contains `pattern`.
     pub fn query(&self, pattern: &str, reset: bool) -> Vec<(String, i64)> {
-        let counters = lock(&self.counters);
+        let counters = read_lock(&self.counters);
         let mut out: Vec<(String, i64)> = counters
             .iter()
             .filter(|(name, _)| name.contains(pattern))
@@ -229,7 +231,7 @@ impl Stats {
     }
 
     pub fn get_counter(&self, name: &str, reset: bool) -> Option<i64> {
-        let counters = lock(&self.counters);
+        let counters = read_lock(&self.counters);
         let c = counters.get(name)?;
         Some(if reset {
             c.swap(0, Ordering::Relaxed)
@@ -240,25 +242,58 @@ impl Stats {
 
     /// Marks a live connection from `ip` for `email` until the guard drops.
     pub fn connect(&'static self, email: &str, level: u32, ip: IpAddr) -> Option<OnlineGuard> {
-        if !self.policy.enabled || email.is_empty() {
-            return None;
+        self.try_connect(email, level, ip).ok().flatten()
+    }
+
+    /// Marks a live connection from `ip` for `email`, enforcing opt-in
+    /// `policy.levels.<level>.maxIps` and `maxConnections` when configured.
+    pub fn try_connect(
+        &'static self,
+        email: &str,
+        level: u32,
+        ip: IpAddr,
+    ) -> Result<Option<OnlineGuard>, &'static str> {
+        if email.is_empty() {
+            return Ok(None);
         }
-        lock(&self.known_users).insert(email.to_string());
         let user_policy = crate::policy::for_level(level);
-        if !user_policy.stats_user_online && !self.policy.user_online {
-            return None;
+        let enforce_limits = user_policy.max_ips > 0 || user_policy.max_connections > 0;
+        let track_online =
+            self.policy.enabled && (user_policy.stats_user_online || self.policy.user_online);
+        if !enforce_limits && !track_online {
+            return Ok(None);
+        }
+        if self.policy.enabled {
+            self.ensure_known_user(email);
         }
         let ip = match ip {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
             ip => ip,
         };
-        // Xray's OnlineMap skips both loopback spellings.
-        if ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-            || ip == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        // Xray's OnlineMap skips both loopback spellings when only tracking stats.
+        if !enforce_limits
+            && (ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                || ip == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
         {
-            return None;
+            return Ok(None);
         }
         let mut online = lock(&self.online);
+        if enforce_limits {
+            if let Some(ips) = online.get(email) {
+                if user_policy.max_ips > 0
+                    && !ips.contains_key(&ip)
+                    && ips.len() >= user_policy.max_ips
+                {
+                    return Err("user IP limit exceeded");
+                }
+                if user_policy.max_connections > 0 {
+                    let active: usize = ips.values().map(|o| o.connections).sum();
+                    if active >= user_policy.max_connections {
+                        return Err("user connection limit exceeded");
+                    }
+                }
+            }
+        }
         let entry = online
             .entry(email.to_owned())
             .or_default()
@@ -269,11 +304,23 @@ impl Stats {
             });
         entry.connections += 1;
         entry.last_seen = unix_now();
-        Some(OnlineGuard {
+        Ok(Some(OnlineGuard {
             stats: self,
             email: email.to_owned(),
             ip,
-        })
+        }))
+    }
+
+    /// Summary of tracked online users and total active connections for metrics.
+    pub fn online_summary(&self) -> (usize, usize) {
+        let online = lock(&self.online);
+        let users = online.len();
+        let connections = online
+            .values()
+            .flat_map(|ips| ips.values())
+            .map(|o| o.connections)
+            .sum();
+        (users, connections)
     }
 
     /// Users with live connections and, per IP, the last time one was opened.
@@ -320,12 +367,28 @@ impl Drop for OnlineGuard {
 
 #[derive(Default, Clone)]
 pub struct Traffic {
-    up: Vec<Arc<AtomicI64>>,
-    down: Vec<Arc<AtomicI64>>,
+    up: [Option<Arc<AtomicI64>>; 3],
+    up_len: usize,
+    down: [Option<Arc<AtomicI64>>; 3],
+    down_len: usize,
     access_close: Option<Arc<crate::log::AccessCloseGuard>>,
 }
 
 impl Traffic {
+    fn push_up(&mut self, counter: Arc<AtomicI64>) {
+        if self.up_len < self.up.len() {
+            self.up[self.up_len] = Some(counter);
+            self.up_len += 1;
+        }
+    }
+
+    fn push_down(&mut self, counter: Arc<AtomicI64>) {
+        if self.down_len < self.down.len() {
+            self.down[self.down_len] = Some(counter);
+            self.down_len += 1;
+        }
+    }
+
     pub fn with_access_close(mut self, guard: Option<Arc<crate::log::AccessCloseGuard>>) -> Self {
         self.access_close = guard;
         self
@@ -335,7 +398,7 @@ impl Traffic {
         if let Some(guard) = &self.access_close {
             guard.add_up(bytes);
         }
-        for c in &self.up {
+        for c in self.up[..self.up_len].iter().flatten() {
             c.fetch_add(bytes as i64, Ordering::Relaxed);
         }
     }
@@ -344,7 +407,7 @@ impl Traffic {
         if let Some(guard) = &self.access_close {
             guard.add_down(bytes);
         }
-        for c in &self.down {
+        for c in self.down[..self.down_len].iter().flatten() {
             c.fetch_add(bytes as i64, Ordering::Relaxed);
         }
     }
@@ -358,6 +421,14 @@ fn unix_now() -> i64 {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn read_lock<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write_lock<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -466,5 +537,58 @@ mod tests {
             stats.get_counter("user>>>david>>>traffic>>>uplink", false),
             Some(0)
         );
+    }
+
+    #[test]
+    fn enforces_max_ips_and_max_connections() {
+        let _lock = crate::policy::TEST_LOCK.lock().unwrap();
+        let cfg = json!({
+            "policy": {
+                "levels": {
+                    "88": {
+                        "maxIps": 2,
+                        "maxConnections": 3
+                    }
+                }
+            }
+        });
+        crate::policy::init(crate::policy::PolicyManager::from_config(&cfg));
+        let stats = leaked(Policy::default());
+
+        let g1 = stats
+            .try_connect("eve", 88, "203.0.113.1".parse().unwrap())
+            .unwrap();
+        let g2 = stats
+            .try_connect("eve", 88, "203.0.113.1".parse().unwrap())
+            .unwrap();
+        let g3 = stats
+            .try_connect("eve", 88, "203.0.113.2".parse().unwrap())
+            .unwrap();
+        assert_eq!(stats.online_summary(), (1, 3));
+
+        // 3rd distinct IP rejected by maxIps
+        assert_eq!(
+            stats
+                .try_connect("eve", 88, "203.0.113.3".parse().unwrap())
+                .err(),
+            Some("user IP limit exceeded")
+        );
+        // 4th connection from existing IP rejected by maxConnections
+        assert_eq!(
+            stats
+                .try_connect("eve", 88, "203.0.113.1".parse().unwrap())
+                .err(),
+            Some("user connection limit exceeded")
+        );
+
+        drop(g3);
+        assert_eq!(stats.online_summary(), (1, 2));
+        // After dropping IP .2, IP .3 is allowed again
+        let g4 = stats
+            .try_connect("eve", 88, "203.0.113.3".parse().unwrap())
+            .unwrap();
+        assert_eq!(stats.online_summary(), (1, 3));
+        drop((g1, g2, g4));
+        assert_eq!(stats.online_summary(), (0, 0));
     }
 }

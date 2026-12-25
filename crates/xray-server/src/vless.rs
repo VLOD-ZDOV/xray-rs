@@ -592,16 +592,16 @@ impl Sniffing {
 /// Waits briefly for the client's first bytes, which routing and sniffing inspect.
 pub(crate) async fn read_first<R: AsyncRead + Unpin>(reader: &mut R, early: &mut Vec<u8>) {
     let deadline = tokio::time::Instant::now() + SNIFF_TIMEOUT;
-    let mut chunk = vec![0u8; 8192];
+    let mut chunk = PooledBuffer::acquire(8192);
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             return;
         }
-        match timeout(left, reader.read(&mut chunk)).await {
+        match timeout(left, reader.read(&mut chunk.buf)).await {
             Ok(Ok(0)) | Err(_) => return,
             Ok(Ok(n)) => {
-                early.extend_from_slice(&chunk[..n]);
+                early.extend_from_slice(&chunk.buf[..n]);
                 if early.len() >= SNIFF_BUFFER_SIZE || !sniff_needs_more(early) {
                     return;
                 }
@@ -735,9 +735,9 @@ pub struct Context {
     pub ss2022_salt_pool: Arc<std::sync::Mutex<xray_proxy::shadowsocks2022::SaltPool>>,
     pub vless_encryption: Option<Arc<xray_vless_encryption::Server>>,
     /// VMess keys derived from `users`; rebuilt lazily after any change to them.
-    pub vmess_keys: std::sync::Mutex<Option<Arc<crate::vmess::Keys>>>,
+    pub vmess_keys: RwLock<Option<Arc<crate::vmess::Keys>>>,
     /// O(1) user lookup tables derived from `users`; rebuilt lazily after changes.
-    pub user_index: std::sync::Mutex<Option<Arc<UserLookupIndex>>>,
+    pub user_index: RwLock<Option<Arc<UserLookupIndex>>>,
     pub ss_users_version: std::sync::atomic::AtomicU64,
 }
 
@@ -748,19 +748,27 @@ impl Context {
         let users = self.users.write().unwrap_or_else(PoisonError::into_inner);
         *self
             .vmess_keys
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner) = None;
         *self
             .user_index
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner) = None;
         users
     }
 
     pub fn user_lookup(&self, users: &[User]) -> Arc<UserLookupIndex> {
+        if let Some(existing) = self
+            .user_index
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return Arc::clone(existing);
+        }
         let mut guard = self
             .user_index
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = guard.as_ref() {
             return Arc::clone(existing);
@@ -1122,7 +1130,17 @@ where
         stream.release_record_alignment();
     }
     let user_policy = crate::policy::for_level(user.level);
-    let _online = stats::get().connect(&user.email, user.level, peer.ip());
+    let _online = match stats::get().try_connect(&user.email, user.level, peer.ip()) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            crate::log::warn!(
+                "vless: rejected {} ({}): {reason}",
+                log::mask(peer),
+                user.email
+            );
+            return Ok(());
+        }
+    };
     if request.command == Command::Mux {
         let info = mux::Info {
             peer,
@@ -1229,19 +1247,21 @@ where
 
                 let activity = Activity::new();
                 relay_policy(
-                    copy_buf(
+                    copy_buf_limited(
                         &mut client_r,
                         &mut target_w,
                         &activity,
                         |n| traffic.up(n),
                         user_policy.buffer_size,
+                        user_policy.speed_limit_bytes_per_sec,
                     ),
-                    copy_buf(
+                    copy_buf_limited(
                         &mut target_r,
                         &mut client_w,
                         &activity,
                         |n| traffic.down(n),
                         user_policy.buffer_size,
+                        user_policy.speed_limit_bytes_per_sec,
                     ),
                     &activity,
                     user_policy,
@@ -1265,19 +1285,21 @@ where
                 let (mut uplink, mut downlink) = tokio::io::split(stream);
                 let activity = Activity::new();
                 relay_policy(
-                    copy_buf(
+                    copy_buf_limited(
                         &mut uplink,
                         &mut target_w,
                         &activity,
                         |n| traffic.up(n),
                         user_policy.buffer_size,
+                        user_policy.speed_limit_bytes_per_sec,
                     ),
-                    copy_buf(
+                    copy_buf_limited(
                         &mut target_r,
                         &mut downlink,
                         &activity,
                         |n| traffic.down(n),
                         user_policy.buffer_size,
+                        user_policy.speed_limit_bytes_per_sec,
                     ),
                     &activity,
                     user_policy,
@@ -1573,9 +1595,14 @@ where
     .await
 }
 
-/// A pool of reusable memory buffers for stream copying to avoid heap churn.
-static BUFFER_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
-const MAX_POOLED_BUFFERS: usize = 32;
+/// Per-thread pool of reusable copy buffers: avoids cross-core mutex contention
+/// and covers both TCP (`policy.bufferSize`) and UDP (65 KiB) buffers.
+const MAX_POOLED_BUFFERS: usize = 16;
+const MAX_POOLED_CAPACITY: usize = 256 * 1024;
+
+thread_local! {
+    static BUFFER_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 pub(crate) struct PooledBuffer {
     pub(crate) buf: Vec<u8>,
@@ -1584,40 +1611,61 @@ pub(crate) struct PooledBuffer {
 impl PooledBuffer {
     pub(crate) fn acquire(capacity: usize) -> Self {
         let target_cap = capacity.max(512);
-        if let Ok(mut pool) = BUFFER_POOL.lock() {
-            if let Some(mut buf) = pool.pop() {
-                if buf.capacity() >= target_cap {
-                    // Pooled buffers keep their length: only the grown tail is zeroed.
-                    buf.resize(target_cap, 0);
-                    return Self { buf };
-                }
-                pool.push(buf);
-            }
-        }
+        let reused = BUFFER_POOL
+            .try_with(|cell| {
+                let Ok(mut pool) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                // Pick the smallest cached buffer that fits without reallocation.
+                let best = pool
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.capacity() >= target_cap)
+                    .min_by_key(|(_, b)| b.capacity())
+                    .map(|(i, _)| i)?;
+                let mut buf = pool.swap_remove(best);
+                // Pooled buffers keep their initialized length: only a grown tail is zeroed.
+                buf.resize(target_cap, 0);
+                Some(buf)
+            })
+            .ok()
+            .flatten();
         Self {
-            buf: vec![0u8; target_cap],
+            buf: reused.unwrap_or_else(|| vec![0u8; target_cap]),
         }
     }
 }
 
 impl Drop for PooledBuffer {
     fn drop(&mut self) {
-        if self.buf.capacity() <= 32 * 1024 {
-            if let Ok(mut pool) = BUFFER_POOL.lock() {
-                if pool.len() < MAX_POOLED_BUFFERS {
-                    pool.push(std::mem::take(&mut self.buf));
+        let cap = self.buf.capacity();
+        if cap > 0 && cap <= MAX_POOLED_CAPACITY {
+            let _ = BUFFER_POOL.try_with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    if pool.len() < MAX_POOLED_BUFFERS {
+                        pool.push(std::mem::take(&mut self.buf));
+                    }
                 }
-            }
+            });
         }
     }
 }
 
 /// Reads into a pooled buffer that is held only while data is ready: an idle flow
 /// returns it on every Pending, so open but quiet flows cost no copy buffers.
-async fn read_pooled<R: AsyncRead + Unpin>(
+/// When `needs_flush` is set and the reader has no immediately available bytes,
+/// flushes the writer before parking so request/response traffic is never stalled
+/// while bulk transfers coalesce writes without redundant flushes.
+async fn read_pooled_or_flush<R, W>(
     reader: &mut R,
+    writer: &mut W,
     buf_size: usize,
-) -> io::Result<(PooledBuffer, usize)> {
+    needs_flush: &mut bool,
+) -> io::Result<(PooledBuffer, usize)>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     std::future::poll_fn(|cx| {
         let mut pooled = PooledBuffer::acquire(buf_size);
         let mut buf = ReadBuf::new(&mut pooled.buf);
@@ -1627,7 +1675,17 @@ async fn read_pooled<R: AsyncRead + Unpin>(
                 Poll::Ready(Ok((pooled, n)))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                drop(pooled);
+                if *needs_flush {
+                    match Pin::new(&mut *writer).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => *needs_flush = false,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => {}
+                    }
+                }
+                Poll::Pending
+            }
         }
     })
     .await
@@ -1644,17 +1702,55 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    copy_buf_limited(reader, writer, activity, count, buf_size, 0).await
+}
+
+pub(crate) async fn copy_buf_limited<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    activity: &Activity,
+    count: impl Fn(usize),
+    buf_size: usize,
+    speed_limit_bps: u64,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut needs_flush = false;
+    let mut rate_start = tokio::time::Instant::now();
+    let mut rate_bytes: u64 = 0;
     loop {
-        let (pooled, n) = read_pooled(reader, buf_size).await?;
+        let (pooled, n) = read_pooled_or_flush(reader, writer, buf_size, &mut needs_flush).await?;
         if n == 0 {
+            if needs_flush {
+                writer.flush().await?;
+            }
             let _ = writer.shutdown().await;
             return Ok(());
         }
         writer.write_all(&pooled.buf[..n]).await?;
         drop(pooled);
-        writer.flush().await?;
+        needs_flush = true;
         count(n);
         activity.touch();
+        if speed_limit_bps > 0 {
+            rate_bytes = rate_bytes.saturating_add(n as u64);
+            let elapsed = rate_start.elapsed();
+            let expected = Duration::from_secs_f64(rate_bytes as f64 / speed_limit_bps as f64);
+            if expected > elapsed {
+                if needs_flush {
+                    writer.flush().await?;
+                    needs_flush = false;
+                }
+                tokio::time::sleep(expected - elapsed).await;
+            }
+            // Periodically re-anchor so long idle periods do not build unbounded burst debt.
+            if elapsed >= Duration::from_secs(1) {
+                rate_start = tokio::time::Instant::now();
+                rate_bytes = 0;
+            }
+        }
     }
 }
 
@@ -2434,5 +2530,44 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         crate::policy::init_single(crate::policy::PolicySettings::default());
+    }
+
+    #[test]
+    fn pooled_buffer_reuses_64k_udp_and_large_tcp_buffers() {
+        let first = PooledBuffer::acquire(65537);
+        let ptr = first.buf.as_ptr();
+        drop(first);
+
+        let second = PooledBuffer::acquire(65537);
+        assert_eq!(
+            second.buf.as_ptr(),
+            ptr,
+            "65 KiB buffer must be returned to and reused from the thread-local pool"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_buf_flushes_on_pending_and_eof() {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let (mut dst_tx, mut dst_rx) = tokio::io::duplex(4096);
+        let activity = Activity::new();
+
+        let copy_task =
+            tokio::spawn(
+                async move { copy_buf(&mut rx, &mut dst_tx, &activity, |_| {}, 4096).await },
+            );
+
+        tx.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        dst_rx.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+
+        tx.write_all(b"pong").await.unwrap();
+        tx.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        dst_rx.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"pong");
+
+        copy_task.await.unwrap().unwrap();
     }
 }

@@ -30,9 +30,17 @@ impl Keys {
     pub(crate) fn get(ctx: &Context) -> Arc<Self> {
         // Built under the users read lock; Context::users_mut clears it under the write lock.
         let users = ctx.users.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(keys) = ctx
+            .vmess_keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            return keys.clone();
+        }
         let mut cache = ctx
             .vmess_keys
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(keys) = cache.as_ref() {
             return keys.clone();
@@ -97,7 +105,17 @@ where
     let user_email = server_users[hs.user_index].email.clone();
     let user_level = levels.get(hs.user_index).copied().unwrap_or(0);
     let user_policy = crate::policy::for_level(user_level);
-    let _online = stats::get().connect(&user_email, user_level, peer.ip());
+    let _online = match stats::get().try_connect(&user_email, user_level, peer.ip()) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            crate::log::warn!(
+                "vmess: rejected {} ({}): {reason}",
+                crate::log::mask(peer),
+                user_email
+            );
+            return Ok(());
+        }
+    };
 
     let host = match &hs.target.addr {
         TargetAddr::Ip(ip) => Host::Ip(*ip),
@@ -172,19 +190,21 @@ where
 
             let activity = Activity::new();
             crate::vless::relay_policy(
-                crate::vless::copy_buf(
+                crate::vless::copy_buf_limited(
                     &mut server_r,
                     &mut target_w,
                     &activity,
                     |n| traffic.up(n),
                     user_policy.buffer_size,
+                    user_policy.speed_limit_bytes_per_sec,
                 ),
-                crate::vless::copy_buf(
+                crate::vless::copy_buf_limited(
                     &mut target_r,
                     &mut server_w,
                     &activity,
                     |n| traffic.down(n),
                     user_policy.buffer_size,
+                    user_policy.speed_limit_bytes_per_sec,
                 ),
                 &activity,
                 user_policy,
@@ -197,25 +217,26 @@ where
             let target_addr = cone.target(&route_host, port).await?;
 
             let up = async {
-                let mut packet = vec![0u8; 65535];
                 loop {
-                    let n = server_r.read(&mut packet).await?;
+                    let mut packet = crate::vless::PooledBuffer::acquire(65535);
+                    let n = server_r.read(&mut packet.buf).await?;
                     if n == 0 {
                         break;
                     }
                     activity.touch();
-                    cone.send_to(&packet[..n], target_addr).await?;
+                    cone.send_to(&packet.buf[..n], target_addr).await?;
+                    drop(packet);
                     traffic.up(n);
                 }
                 Ok::<(), io::Error>(())
             };
 
             let down = async {
-                let mut buf = vec![0u8; 65535];
                 loop {
-                    let (n, _from) = cone.recv_from(&mut buf).await?;
+                    let (pooled, n, _from) = cone.recv_from_pooled().await?;
                     activity.touch();
-                    server_w.write_all(&buf[..n]).await?;
+                    server_w.write_all(&pooled.buf[..n]).await?;
+                    drop(pooled);
                     server_w.flush().await?;
                     traffic.down(n);
                 }

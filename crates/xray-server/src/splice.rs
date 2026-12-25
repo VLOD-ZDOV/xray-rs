@@ -20,7 +20,15 @@ use tokio::io::Interest;
 use tokio::net::TcpStream;
 
 #[cfg(target_os = "linux")]
-const PIPE_CAPACITY: usize = 1024 * 1024;
+use std::sync::Mutex;
+
+#[cfg(target_os = "linux")]
+const PIPE_CAPACITY: usize = 128 * 1024;
+#[cfg(target_os = "linux")]
+const MAX_POOLED_PIPES: usize = 64;
+
+#[cfg(target_os = "linux")]
+static PIPE_POOL: Mutex<Vec<Pipe>> = Mutex::new(Vec::new());
 
 #[cfg(target_os = "linux")]
 struct Pipe {
@@ -30,10 +38,27 @@ struct Pipe {
 
 #[cfg(target_os = "linux")]
 impl Pipe {
+    fn acquire() -> io::Result<Self> {
+        if let Ok(mut pool) = PIPE_POOL.lock() {
+            if let Some(pipe) = pool.pop() {
+                return Ok(pipe);
+            }
+        }
+        Self::new()
+    }
+
+    fn release(self) {
+        if let Ok(mut pool) = PIPE_POOL.lock() {
+            if pool.len() < MAX_POOLED_PIPES {
+                pool.push(self);
+            }
+        }
+    }
+
     fn new() -> io::Result<Self> {
         let (read_fd, write_fd) = nix::unistd::pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
             .map_err(|e| io::Error::from_raw_os_error(e as i32))?;
-        // Set pipe buffer capacity to 1 MB for high throughput
+        // 128 KiB balances throughput and Linux's fs.pipe-user-pages-soft limit (64 MiB).
         let _ = nix::fcntl::fcntl(
             &write_fd,
             nix::fcntl::FcntlArg::F_SETPIPE_SZ(PIPE_CAPACITY as i32),
@@ -57,10 +82,10 @@ pub async fn splice_half(
     activity: &crate::vless::Activity,
     count: impl Fn(usize),
 ) -> io::Result<()> {
-    let pipe = Pipe::new()?;
+    let pipe = Pipe::acquire()?;
     let mut in_pipe = 0;
 
-    loop {
+    let result = loop {
         let step = poll_fn(|cx| {
             loop {
                 if in_pipe == 0 {
@@ -110,16 +135,70 @@ pub async fn splice_half(
             }
         });
 
-        match step.await? {
-            Some(n) => {
+        match step.await {
+            Ok(Some(n)) => {
                 count(n);
                 activity.touch();
             }
-            None => {
-                // Outbound EOF, flush remaining
-                break;
-            }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
         }
+    };
+
+    // Only reuse an empty pipe so unread bytes never leak into another flow.
+    if in_pipe == 0 {
+        pipe.release();
     }
-    Ok(())
+    result
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn splice_half_transfers_data_and_reuses_pipe() {
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let a2 = l2.local_addr().unwrap();
+
+        let (c1, s1) = tokio::join!(TcpStream::connect(a1), l1.accept());
+        let (c2, s2) = tokio::join!(TcpStream::connect(a2), l2.accept());
+        let mut sender = c1.unwrap();
+        let from = s1.unwrap().0;
+        let to = c2.unwrap();
+        let mut receiver = s2.unwrap().0;
+
+        let payload = vec![0x5Au8; 256 * 1024];
+        let expected = payload.clone();
+        let send_task = tokio::spawn(async move {
+            sender.write_all(&payload).await.unwrap();
+            sender.shutdown().await.unwrap();
+        });
+        let recv_task = tokio::spawn(async move {
+            let mut out = Vec::new();
+            receiver.read_to_end(&mut out).await.unwrap();
+            out
+        });
+
+        let activity = crate::vless::Activity::new();
+        let counted = AtomicUsize::new(0);
+        splice_half(&from, &to, &activity, |n| {
+            counted.fetch_add(n, Ordering::Relaxed);
+        })
+        .await
+        .unwrap();
+        drop(to);
+
+        send_task.await.unwrap();
+        let received = recv_task.await.unwrap();
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+        assert_eq!(counted.load(Ordering::Relaxed), expected.len());
+        assert!(!PIPE_POOL.lock().unwrap().is_empty());
+    }
 }

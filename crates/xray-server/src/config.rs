@@ -1370,7 +1370,15 @@ fn validate_policy(root: &Value) -> Result<(), String> {
         if !level.is_object() {
             return Err(format!("policy.levels.{name} must be an object"));
         }
-        for field in ["handshake", "connIdle", "uplinkOnly", "downlinkOnly"] {
+        for field in [
+            "handshake",
+            "connIdle",
+            "uplinkOnly",
+            "downlinkOnly",
+            "maxIps",
+            "maxConnections",
+            "speedLimitKbps",
+        ] {
             if let Some(value) = level.get(field).filter(|value| !value.is_null()) {
                 let Some(value) = value.as_u64() else {
                     return Err(format!(

@@ -148,7 +148,33 @@ pub async fn fetch(chain: &[CertificateDer<'static>]) -> Result<Vec<u8>, String>
         }
     };
     let (_, issuer) = X509Certificate::from_der(issuer_der).map_err(|e| e.to_string())?;
-    http(&server, Some(&request(&leaf, &issuer))).await
+    let resp = http(&server, Some(&request(&leaf, &issuer))).await?;
+    validate_ocsp_response_status(&resp)?;
+    Ok(resp)
+}
+
+/// Validates RFC 6960 `OCSPResponse ::= SEQUENCE { responseStatus ENUMERATED, ... }`
+/// so non-successful responses (`malformedRequest`, `tryLater`, `unauthorized`) are not stapled.
+fn validate_ocsp_response_status(der_bytes: &[u8]) -> Result<(), String> {
+    if der_bytes.len() < 5 || der_bytes[0] != 0x30 {
+        return Err("OCSP response is not a DER SEQUENCE".into());
+    }
+    let len_byte = der_bytes[1];
+    let inner_offset = if len_byte & 0x80 == 0 {
+        2
+    } else {
+        let count = usize::from(len_byte & 0x7f);
+        if count == 0 || count > 4 || 2 + count > der_bytes.len() {
+            return Err("OCSP response has invalid DER length".into());
+        }
+        2 + count
+    };
+    let status = der_bytes.get(inner_offset..inner_offset + 3);
+    match status {
+        Some([0x0a, 0x01, 0x00]) => Ok(()),
+        Some([0x0a, 0x01, code]) => Err(format!("OCSP responder returned status {code}")),
+        _ => Err("OCSP response missing responseStatus".into()),
+    }
 }
 
 #[cfg(test)]
@@ -175,5 +201,13 @@ mod tests {
         assert!(req.ends_with(&[0x02, 0x03, 0x01, 0x02, 0x03]));
         assert_eq!(req[0], 0x30);
         assert_eq!(req[1] as usize, req.len() - 2);
+    }
+
+    #[test]
+    fn validates_ocsp_response_status() {
+        assert!(validate_ocsp_response_status(&[0x30, 0x03, 0x0a, 0x01, 0x00]).is_ok());
+        assert!(validate_ocsp_response_status(&[0x30, 0x81, 0x03, 0x0a, 0x01, 0x00]).is_ok());
+        assert!(validate_ocsp_response_status(&[0x30, 0x03, 0x0a, 0x01, 0x03]).is_err());
+        assert!(validate_ocsp_response_status(b"not der").is_err());
     }
 }

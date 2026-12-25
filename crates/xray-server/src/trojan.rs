@@ -242,7 +242,17 @@ where
 
     let mut early = buf.split_off(header_len);
     let user_policy = crate::policy::for_level(user.level);
-    let _online = stats::get().connect(&user.email, user.level, peer.ip());
+    let _online = match stats::get().try_connect(&user.email, user.level, peer.ip()) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            crate::log::warn!(
+                "trojan: rejected {} ({}): {reason}",
+                crate::log::mask(peer),
+                user.email
+            );
+            return Ok(());
+        }
+    };
 
     let network = match request.command {
         Command::Tcp => Network::Tcp,
@@ -307,19 +317,21 @@ where
             traffic.up(early.len());
             let activity = Activity::new();
             crate::vless::relay_policy(
-                crate::vless::copy_buf(
+                crate::vless::copy_buf_limited(
                     &mut uplink,
                     &mut target_w,
                     &activity,
                     |n| traffic.up(n),
                     user_policy.buffer_size,
+                    user_policy.speed_limit_bytes_per_sec,
                 ),
-                crate::vless::copy_buf(
+                crate::vless::copy_buf_limited(
                     &mut target_r,
                     &mut downlink,
                     &activity,
                     |n| traffic.down(n),
                     user_policy.buffer_size,
+                    user_policy.speed_limit_bytes_per_sec,
                 ),
                 &activity,
                 user_policy,
@@ -332,7 +344,6 @@ where
 
             let up = async {
                 let mut in_buf = early;
-                let mut temp = vec![0u8; 8192];
                 loop {
                     activity.touch();
                     // Process any full Trojan UDP packets currently in in_buf
@@ -361,19 +372,19 @@ where
                             }
                         }
                     }
-                    let n = uplink.read(&mut temp).await?;
+                    let mut temp = crate::vless::PooledBuffer::acquire(8192);
+                    let n = uplink.read(&mut temp.buf).await?;
                     if n == 0 {
                         break;
                     }
-                    in_buf.extend_from_slice(&temp[..n]);
+                    in_buf.extend_from_slice(&temp.buf[..n]);
                 }
                 Ok::<(), io::Error>(())
             };
 
             let down = async {
-                let mut buf = vec![0u8; 65535];
                 loop {
-                    let (n, from) = cone.recv_from(&mut buf).await?;
+                    let (pooled, n, from) = cone.recv_from_pooled().await?;
                     activity.touch();
                     let target = Target::new(
                         TargetAddr::Ip(from.ip()),
@@ -381,10 +392,12 @@ where
                         xray_routing::Network::Udp,
                     );
                     // Datagrams over the Trojan payload limit are dropped, not fatal.
-                    let Ok(wire) = encode_udp_packet(&UdpPacket {
+                    let encoded = encode_udp_packet(&UdpPacket {
                         target,
-                        payload: &buf[..n],
-                    }) else {
+                        payload: &pooled.buf[..n],
+                    });
+                    drop(pooled);
+                    let Ok(wire) = encoded else {
                         continue;
                     };
                     downlink.write_all(&wire).await?;

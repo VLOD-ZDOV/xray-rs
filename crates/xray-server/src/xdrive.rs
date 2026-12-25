@@ -1399,22 +1399,22 @@ impl AsyncRead for XdriveStream {
 
 impl AsyncWrite for XdriveStream {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.write_fut.is_none() {
-            let writer = Arc::clone(&self.writer);
+        let this = self.get_mut();
+        let writer = &this.writer;
+        let fut = this.write_fut.get_or_insert_with(|| {
+            let writer = Arc::clone(writer);
             let bytes = data.to_vec();
-            self.write_fut = Some(Box::pin(async move { writer.write(&bytes).await }));
-        }
-
-        let fut = self.write_fut.as_mut().unwrap();
+            Box::pin(async move { writer.write(&bytes).await })
+        });
         match fut.as_mut().poll(cx) {
             Poll::Ready(res) => {
-                self.write_fut = None;
+                this.write_fut = None;
                 if res.is_ok() {
-                    self.reader.wake();
+                    this.reader.wake();
                 }
                 Poll::Ready(res)
             }
@@ -1426,16 +1426,16 @@ impl AsyncWrite for XdriveStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shutdown_fut.is_none() {
-            let writer = Arc::clone(&self.writer);
-            self.shutdown_fut = Some(Box::pin(async move { writer.shutdown().await }));
-        }
-
-        let fut = self.shutdown_fut.as_mut().unwrap();
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let writer = &this.writer;
+        let fut = this.shutdown_fut.get_or_insert_with(|| {
+            let writer = Arc::clone(writer);
+            Box::pin(async move { writer.shutdown().await })
+        });
         match fut.as_mut().poll(cx) {
             Poll::Ready(res) => {
-                self.shutdown_fut = None;
+                this.shutdown_fut = None;
                 Poll::Ready(res)
             }
             Poll::Pending => Poll::Pending,
@@ -1546,25 +1546,28 @@ impl XdriveListener {
                             let mut hand = handled.lock().await;
 
                             let present: HashSet<String> = sessions.into_iter().collect();
+                            const MAX_XDRIVE_TRACKED: usize = 16_384;
                             for session in &present {
                                 if act.contains(session) {
                                     idle.remove(session);
                                     continue;
                                 }
                                 match idle.get(session) {
-                                    None => {
+                                    None if idle.len() < MAX_XDRIVE_TRACKED => {
                                         idle.insert(session.clone(), now);
                                     }
-                                    Some(&since) => {
-                                        if now.duration_since(since) >= session_ttl {
-                                            expired.push(session.clone());
-                                            idle.remove(session);
-                                        }
+                                    Some(&since) if now.duration_since(since) >= session_ttl => {
+                                        expired.push(session.clone());
+                                        idle.remove(session);
                                     }
+                                    _ => {}
                                 }
                             }
                             idle.retain(|k, _| present.contains(k));
                             hand.retain(|k, &mut at| act.contains(k) || now.duration_since(at) < session_ttl);
+                            if hand.len() > MAX_XDRIVE_TRACKED {
+                                hand.retain(|k, _| act.contains(k));
+                            }
                         }
 
                         for session in expired {
@@ -1686,7 +1689,7 @@ pub async fn start_inbound(
                         params,
                         Arc::clone(&peer_stalled),
                     );
-                    let peer = "127.0.0.1:0".parse().unwrap();
+                    let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
                     let tls = crate::fallback::TlsInfo::default();
 
                     let res = crate::vless::serve_stream(stream, &vless_ctx, peer, &tls).await;
@@ -1861,7 +1864,7 @@ async fn start_http_inbound(
                             let stream = crate::vless::DirectIoWrapper {
                                 inner: st.accept_session(&sess, ann.as_deref()),
                             };
-                            let peer = "127.0.0.1:0".parse().unwrap();
+                            let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
                             let tls = crate::fallback::TlsInfo::default();
                             if let Err(e) =
                                 crate::vless::serve_stream(stream, &vless_ctx, peer, &tls).await

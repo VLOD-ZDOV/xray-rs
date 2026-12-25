@@ -29,11 +29,18 @@ pub fn is_ip_in_pool(ip: &IpAddr) -> bool {
 }
 
 pub fn get_domain_from_fake_ip(ip: &IpAddr) -> Option<String> {
-    GLOBAL_FAKEDNS.get().and_then(|lock| {
-        lock.write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_domain_from_fake_ip(ip)
-    })
+    let lock = GLOBAL_FAKEDNS.get()?;
+    // Fast-path read avoids taking an exclusive write lock for real (non-fake) IPs.
+    if !lock
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_ip_in_pool(ip)
+    {
+        return None;
+    }
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_domain_from_fake_ip(ip)
 }
 
 pub fn get_fake_ip_for_domain(domain: &str, ipv4: bool, ipv6: bool) -> Vec<IpAddr> {

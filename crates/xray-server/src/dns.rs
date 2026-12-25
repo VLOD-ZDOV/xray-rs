@@ -147,7 +147,7 @@ pub async fn resolve_dns_query(domain: &str, port: u16) -> io::Result<Vec<Socket
     let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
     if let Some(hosts) = STATIC_HOSTS.get() {
         if hosts.lookup(&normalized).is_some() {
-            return resolve_via_resolver(domain, port).await;
+            return resolve_via_resolver_normalized(domain, &normalized, port).await;
         }
     }
 
@@ -199,7 +199,7 @@ pub async fn resolve_dns_query(domain: &str, port: u16) -> io::Result<Vec<Socket
         }
     }
 
-    resolve_via_resolver(domain, port).await
+    resolve_via_resolver_normalized(domain, &normalized, port).await
 }
 
 pub(crate) fn is_local_or_dotless_domain(d: &str) -> bool {
@@ -226,9 +226,17 @@ pub async fn resolve_all(domain: &str, port: u16) -> io::Result<Vec<SocketAddr>>
 
 async fn resolve_via_resolver(domain: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+    resolve_via_resolver_normalized(domain, &normalized, port).await
+}
+
+async fn resolve_via_resolver_normalized(
+    domain: &str,
+    normalized: &str,
+    port: u16,
+) -> io::Result<Vec<SocketAddr>> {
     // Prioritize local resolver for dotless domains and local TLDs, matching Xray-core
     // (app/dns/config.go: localTLDsAndDotlessDomainsRules)
-    if is_local_or_dotless_domain(&normalized) {
+    if is_local_or_dotless_domain(normalized) {
         if let Ok(lookup) = SystemDnsResolver.resolve_all(domain, port).await {
             let mut addrs: Vec<SocketAddr> = lookup.socket_addrs().to_vec();
             if !addrs.is_empty() {

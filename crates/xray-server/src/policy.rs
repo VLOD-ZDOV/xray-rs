@@ -17,6 +17,12 @@ pub struct PolicySettings {
     pub stats_user_uplink: bool,
     pub stats_user_downlink: bool,
     pub stats_user_online: bool,
+    /// Opt-in per-user limit on concurrent distinct client IPs (0 = unlimited).
+    pub max_ips: usize,
+    /// Opt-in per-user limit on concurrent active connections (0 = unlimited).
+    pub max_connections: usize,
+    /// Opt-in per-connection speed limit in bytes/sec (0 = unlimited).
+    pub speed_limit_bytes_per_sec: u64,
 }
 
 impl Default for PolicySettings {
@@ -30,6 +36,9 @@ impl Default for PolicySettings {
             stats_user_uplink: false,
             stats_user_downlink: false,
             stats_user_online: false,
+            max_ips: 0,
+            max_connections: 0,
+            speed_limit_bytes_per_sec: 0,
         }
     }
 }
@@ -88,6 +97,15 @@ impl PolicyManager {
                     }
                     if let Some(b) = val.get("statsUserOnline").and_then(Value::as_bool) {
                         settings.stats_user_online = b;
+                    }
+                    if let Some(v) = val.get("maxIps").and_then(Value::as_u64) {
+                        settings.max_ips = usize::try_from(v).unwrap_or(usize::MAX);
+                    }
+                    if let Some(v) = val.get("maxConnections").and_then(Value::as_u64) {
+                        settings.max_connections = usize::try_from(v).unwrap_or(usize::MAX);
+                    }
+                    if let Some(kbps) = val.get("speedLimitKbps").and_then(Value::as_u64) {
+                        settings.speed_limit_bytes_per_sec = kbps.saturating_mul(1024);
                     }
                     mgr.levels.insert(lvl, settings);
                 }
@@ -308,5 +326,20 @@ mod tests {
         );
         assert_eq!(m.for_level(2).handshake, Duration::from_secs(60));
         assert_eq!(m.for_level(3).buffer_size, 32 * 1024);
+    }
+
+    #[test]
+    fn parses_opt_in_user_limits() {
+        let m = PolicyManager::from_config(&serde_json::json!({
+            "policy": {"levels": {"7": {
+                "maxIps": 3,
+                "maxConnections": 50,
+                "speedLimitKbps": 512
+            }}}
+        }));
+        let p = m.for_level(7);
+        assert_eq!(p.max_ips, 3);
+        assert_eq!(p.max_connections, 50);
+        assert_eq!(p.speed_limit_bytes_per_sec, 512 * 1024);
     }
 }

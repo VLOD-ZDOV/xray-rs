@@ -1332,12 +1332,16 @@ impl<'a> Query<'a> {
     }
 }
 
+const MAX_CONCURRENT_WEBHOOKS: usize = 64;
+const MAX_WEBHOOK_SEEN: usize = 16_384;
+
 pub struct WebhookNotifier {
     pub url: String,
     pub socket_path: Option<String>,
     pub headers: HashMap<String, String>,
     pub deduplication: u32,
-    seen: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    seen: std::sync::Mutex<(HashMap<String, std::time::Instant>, std::time::Instant)>,
+    semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl WebhookNotifier {
@@ -1348,7 +1352,8 @@ impl WebhookNotifier {
             socket_path,
             headers,
             deduplication,
-            seen: std::sync::Mutex::new(HashMap::new()),
+            seen: std::sync::Mutex::new((HashMap::new(), std::time::Instant::now())),
+            semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WEBHOOKS)),
         }
     }
 
@@ -1357,6 +1362,10 @@ impl WebhookNotifier {
         if self.is_duplicate(email) {
             return;
         }
+        let Ok(permit) = Arc::clone(&self.semaphore).try_acquire_owned() else {
+            crate::log::debug!("webhook: concurrency limit reached, dropping event");
+            return;
+        };
 
         let network_str = match query.network {
             Network::Tcp => "tcp",
@@ -1367,12 +1376,13 @@ impl WebhookNotifier {
         } else if let Some(ip) = query.ip {
             format!("{ip}:{}", query.port)
         } else {
-            format!("{}:{}", query.port, query.port)
+            format!("0.0.0.0:{}", query.port)
         };
         let orig_target = format!("{network_str}:{dest}");
         let inbound_local = query
             .local_ip
             .map(|ip| format!("{ip}:{}", query.inbound_port));
+        let inbound_name = query.inbound_protocol.unwrap_or("unknown");
 
         let event = json!({
             "email": if email.is_empty() { Value::Null } else { json!(email) },
@@ -1384,7 +1394,7 @@ impl WebhookNotifier {
             "originalTarget": orig_target,
             "routeTarget": Value::Null,
             "inboundTag": query.inbound,
-            "inboundName": "socks",
+            "inboundName": inbound_name,
             "inboundLocal": inbound_local,
             "outboundTag": outbound_tag,
             "ts": std::time::SystemTime::now()
@@ -1399,6 +1409,7 @@ impl WebhookNotifier {
         let headers = self.headers.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = post_webhook(&url, socket_path.as_deref(), &headers, &body).await;
         });
     }
@@ -1409,14 +1420,27 @@ impl WebhookNotifier {
         }
         let ttl = std::time::Duration::from_secs(self.deduplication as u64);
         let now = std::time::Instant::now();
-        let mut seen = self
+        let mut guard = self
             .seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        seen.retain(|_, time| now.duration_since(*time) < ttl);
+        let (seen, last_prune) = &mut *guard;
+        // Prune periodically rather than scanning on every single call.
+        let prune_interval = (ttl / 2).max(std::time::Duration::from_secs(1));
+        if seen.len() > 256 && now.duration_since(*last_prune) >= prune_interval {
+            seen.retain(|_, time| now.duration_since(*time) < ttl);
+            *last_prune = now;
+        }
         if let Some(last) = seen.get(email) {
             if now.duration_since(*last) < ttl {
                 return true;
+            }
+        }
+        if seen.len() >= MAX_WEBHOOK_SEEN {
+            seen.retain(|_, time| now.duration_since(*time) < ttl);
+            *last_prune = now;
+            if seen.len() >= MAX_WEBHOOK_SEEN {
+                seen.clear();
             }
         }
         seen.insert(email.to_string(), now);
@@ -1447,17 +1471,24 @@ async fn post_webhook(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let clean_url = url_str.strip_prefix("http://").unwrap_or(url_str);
+        let (use_tls, clean_url) = if let Some(rest) = url_str.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = url_str.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            (false, url_str)
+        };
+        let default_port = if use_tls { 443 } else { 80 };
         let (host_port, path) = match clean_url.find('/') {
             Some(idx) => (&clean_url[..idx], &clean_url[idx..]),
             None => (clean_url, "/"),
         };
-        let (host, port) = match host_port.find(':') {
-            Some(idx) => (
-                &host_port[..idx],
-                host_port[idx + 1..].parse::<u16>().unwrap_or(80),
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) if !h.contains(']') || h.ends_with(']') => (
+                h.trim_matches(|c| c == '[' || c == ']'),
+                p.parse::<u16>().unwrap_or(default_port),
             ),
-            None => (host_port, 80),
+            _ => (host_port.trim_matches(|c| c == '[' || c == ']'), default_port),
         };
 
         let mut req = format!(
@@ -1487,6 +1518,23 @@ async fn post_webhook(
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf).await;
             }
+        } else if use_tls {
+            let tcp = tokio::net::TcpStream::connect((host, port)).await?;
+            let roots = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let tls_cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+            let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let mut stream = connector.connect(server_name, tcp).await?;
+            stream.write_all(req.as_bytes()).await?;
+            stream.write_all(body).await?;
+            stream.flush().await?;
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
         } else {
             let mut stream = tokio::net::TcpStream::connect((host, port)).await?;
             stream.write_all(req.as_bytes()).await?;

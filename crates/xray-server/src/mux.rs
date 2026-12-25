@@ -194,6 +194,10 @@ struct XudpSessionState {
     expire_at: Arc<std::sync::atomic::AtomicU64>,
 }
 
+const MAX_XUDP_SESSIONS: usize = 8192;
+const MAX_RESOLVED_CACHE: usize = 256;
+const RESOLVED_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
 static XUDP_MANAGER: std::sync::LazyLock<
     std::sync::RwLock<HashMap<[u8; 8], Arc<XudpSessionState>>>,
 > = std::sync::LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
@@ -387,11 +391,23 @@ where
                             uplink: tx.clone(),
                             expire_at: expire_at.clone(),
                         });
-                        {
+                        let inserted = {
                             let mut mgr = XUDP_MANAGER
                                 .write()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            mgr.insert(gid, state);
+                            if mgr.len() >= MAX_XUDP_SESSIONS {
+                                false
+                            } else {
+                                mgr.insert(gid, state);
+                                true
+                            }
+                        };
+                        if !inserted {
+                            crate::log::warn!(
+                                "mux: XUDP global session limit ({MAX_XUDP_SESSIONS}) reached"
+                            );
+                            let _ = out_tx.send(end_frame(frame.id, true)).await;
+                            continue;
                         }
                         tokio::spawn(xudp_worker(
                             gid,
@@ -570,7 +586,8 @@ async fn xudp_worker(
     let result: io::Result<()> = async {
         let conn_idle = crate::policy::for_level(dial.level).conn_idle;
         let cone = ConeUdp::open(dial.router.clone(), &dial.decision).await?;
-        let mut resolved: HashMap<(String, u16), SocketAddr> = HashMap::new();
+        let mut resolved: HashMap<(String, u16), (SocketAddr, tokio::time::Instant)> =
+            HashMap::new();
         let last_active = std::sync::atomic::AtomicU64::new(unix_secs());
         let up = async {
             while let Some(packet) = input.recv().await {
@@ -584,10 +601,25 @@ async fn xudp_worker(
                     .as_ref()
                     .map_or((&target.0, target.1), |(h, p)| (h, *p));
                 let key = (host_label(host), port);
-                let addr = match resolved.get(&key) {
-                    Some(addr) => *addr,
+                let now = tokio::time::Instant::now();
+                let cached = resolved
+                    .get(&key)
+                    .filter(|(_, at)| now.duration_since(*at) < RESOLVED_TTL)
+                    .map(|(addr, _)| *addr);
+                let addr = match cached {
+                    Some(addr) => addr,
                     None => match cone.target(host, port).await {
-                        Ok(addr) => *resolved.entry(key).or_insert(addr),
+                        Ok(addr) => {
+                            if resolved.len() >= MAX_RESOLVED_CACHE {
+                                resolved
+                                    .retain(|_, (_, at)| now.duration_since(*at) < RESOLVED_TTL);
+                                if resolved.len() >= MAX_RESOLVED_CACHE {
+                                    resolved.clear();
+                                }
+                            }
+                            resolved.insert(key, (addr, now));
+                            addr
+                        }
                         Err(e) => {
                             crate::log::debug!("mux xudp {gid:?}: {e}");
                             continue;
@@ -602,7 +634,6 @@ async fn xudp_worker(
             Ok::<(), io::Error>(())
         };
         let down = async {
-            let mut buf = vec![0u8; 65535];
             loop {
                 let exp = expire_at.load(std::sync::atomic::Ordering::Relaxed);
                 let now = std::time::SystemTime::now()
@@ -614,9 +645,9 @@ async fn xudp_worker(
                 }
 
                 let recv_res =
-                    timeout(std::time::Duration::from_secs(5), cone.recv_from(&mut buf)).await;
-                let (n, from) = match recv_res {
-                    Ok(Ok(pair)) => pair,
+                    timeout(std::time::Duration::from_secs(5), cone.recv_from_pooled()).await;
+                let (pooled, n, from) = match recv_res {
+                    Ok(Ok(triple)) => triple,
                     Ok(Err(e)) => return Err(e),
                     Err(_) => {
                         let exp = expire_at.load(std::sync::atomic::Ordering::Relaxed);
@@ -643,8 +674,14 @@ async fn xudp_worker(
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
                 if let Some((id, ref out)) = current_downlink {
-                    let frame =
-                        encode_frame(id, STATUS_KEEP, OPTION_DATA, Some(from), Some(&buf[..n]));
+                    let frame = encode_frame(
+                        id,
+                        STATUS_KEEP,
+                        OPTION_DATA,
+                        Some(from),
+                        Some(&pooled.buf[..n]),
+                    );
+                    drop(pooled);
                     if out.send(frame).await.is_err() {
                         *downlink
                             .write()
@@ -686,7 +723,8 @@ async fn udp_session(
     let result: io::Result<()> = async {
         let conn_idle = crate::policy::for_level(dial.level).conn_idle;
         let cone = ConeUdp::open(dial.router.clone(), &dial.decision).await?;
-        let mut resolved: HashMap<(String, u16), SocketAddr> = HashMap::new();
+        let mut resolved: HashMap<(String, u16), (SocketAddr, tokio::time::Instant)> =
+            HashMap::new();
         let up = async {
             while let Some(packet) = input.recv().await {
                 if packet.data.is_empty() {
@@ -697,10 +735,25 @@ async fn udp_session(
                     .as_ref()
                     .map_or((&target.0, target.1), |(h, p)| (h, *p));
                 let key = (host_label(host), port);
-                let addr = match resolved.get(&key) {
-                    Some(addr) => *addr,
+                let now = tokio::time::Instant::now();
+                let cached = resolved
+                    .get(&key)
+                    .filter(|(_, at)| now.duration_since(*at) < RESOLVED_TTL)
+                    .map(|(addr, _)| *addr);
+                let addr = match cached {
+                    Some(addr) => addr,
                     None => match cone.target(host, port).await {
-                        Ok(addr) => *resolved.entry(key).or_insert(addr),
+                        Ok(addr) => {
+                            if resolved.len() >= MAX_RESOLVED_CACHE {
+                                resolved
+                                    .retain(|_, (_, at)| now.duration_since(*at) < RESOLVED_TTL);
+                                if resolved.len() >= MAX_RESOLVED_CACHE {
+                                    resolved.clear();
+                                }
+                            }
+                            resolved.insert(key, (addr, now));
+                            addr
+                        }
                         Err(e) => {
                             crate::log::debug!("mux udp {id}: {e}");
                             continue;
@@ -715,13 +768,19 @@ async fn udp_session(
             Ok::<(), io::Error>(())
         };
         let down = async {
-            let mut buf = vec![0u8; 65535];
             loop {
-                let (n, from) = timeout(conn_idle, cone.recv_from(&mut buf))
+                let (pooled, n, from) = timeout(conn_idle, cone.recv_from_pooled())
                     .await
                     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle"))??;
                 dial.traffic.down(n);
-                let frame = encode_frame(id, STATUS_KEEP, OPTION_DATA, Some(from), Some(&buf[..n]));
+                let frame = encode_frame(
+                    id,
+                    STATUS_KEEP,
+                    OPTION_DATA,
+                    Some(from),
+                    Some(&pooled.buf[..n]),
+                );
+                drop(pooled);
                 out.send(frame)
                     .await
                     .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;

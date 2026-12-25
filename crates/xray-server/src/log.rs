@@ -4,7 +4,7 @@
 
 use std::fmt::Display;
 use std::fs::OpenOptions;
-use std::io::{LineWriter, Write};
+use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -81,6 +81,45 @@ fn open_sinks(settings: &Settings) -> Result<(Option<Sink>, Option<Sink>), Strin
     Ok((open_sink(&settings.error)?, open_sink(&settings.access)?))
 }
 
+const ASYNC_LOG_QUEUE_CAPACITY: usize = 4096;
+
+/// Non-blocking writer for file logs: offloads disk I/O to a dedicated thread
+/// so Tokio worker threads never stall on slow filesystems.
+struct AsyncLogWriter {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl AsyncLogWriter {
+    fn spawn(mut target: Box<dyn Write + Send>) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(ASYNC_LOG_QUEUE_CAPACITY);
+        let _ = std::thread::Builder::new()
+            .name("xray-log-writer".into())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let _ = target.write_all(&first);
+                    // Drain any queued lines before flushing once for the batch.
+                    while let Ok(next) = rx.try_recv() {
+                        let _ = target.write_all(&next);
+                    }
+                    let _ = target.flush();
+                }
+            });
+        Self { tx }
+    }
+}
+
+impl Write for AsyncLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Drop on full queue rather than stalling proxy traffic.
+        let _ = self.tx.try_send(buf.to_vec());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// `""` is stdout, `"none"` disables the log, anything else is a file path.
 fn open_sink(target: &str) -> Result<Option<Sink>, String> {
     match target {
@@ -92,7 +131,8 @@ fn open_sink(target: &str) -> Result<Option<Sink>, String> {
                 .append(true)
                 .open(path)
                 .map_err(|e| format!("failed to open log {path}: {e}"))?;
-            Ok(Some(Mutex::new(Box::new(LineWriter::new(file)))))
+            let writer = AsyncLogWriter::spawn(Box::new(std::io::BufWriter::new(file)));
+            Ok(Some(Mutex::new(Box::new(writer))))
         }
     }
 }
@@ -454,8 +494,10 @@ fn mask_text(line: &str) -> String {
 }
 
 fn write_line(sink: &Sink, line: std::fmt::Arguments<'_>) {
+    // Format and mask outside the sink lock to minimize lock hold time.
+    let formatted = format!("{} {}\n", timestamp(), mask_text(&line.to_string()));
     let mut out = sink.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = writeln!(out, "{} {}", timestamp(), mask_text(&line.to_string()));
+    let _ = out.write_all(formatted.as_bytes());
 }
 
 /// A parsed TZif transition table. `transitions` holds `(unix time, offset)`

@@ -614,7 +614,18 @@ async fn handle_connection(
     };
 
     let peer_addr = connection.remote_address();
-    let _online = stats::get().connect(&user.email, user.level, peer_addr.ip());
+    let _online = match stats::get().try_connect(&user.email, user.level, peer_addr.ip()) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            crate::log::warn!(
+                "hysteria: rejected {} ({}): {reason}",
+                crate::log::mask(peer_addr),
+                user.email
+            );
+            connection.close(0x100u32.into(), reason.as_bytes());
+            return;
+        }
+    };
 
     let conn_for_tcp = connection.clone();
     let ctx_for_tcp = ctx.clone();
@@ -735,19 +746,21 @@ async fn handle_tcp_streams(
             let policy = crate::policy::for_level(user.level);
             let activity = vless::Activity::new();
             let _ = vless::relay_policy(
-                vless::copy_buf(
+                vless::copy_buf_limited(
                     &mut recv,
                     &mut out_w,
                     &activity,
                     |n| traffic.up(n),
                     policy.buffer_size,
+                    policy.speed_limit_bytes_per_sec,
                 ),
-                vless::copy_buf(
+                vless::copy_buf_limited(
                     &mut out_r,
                     &mut send,
                     &activity,
                     |n| traffic.down(n),
                     policy.buffer_size,
+                    policy.speed_limit_bytes_per_sec,
                 ),
                 &activity,
                 policy,
