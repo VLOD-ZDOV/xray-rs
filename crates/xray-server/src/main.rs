@@ -4,6 +4,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod anytls;
 mod api;
 mod api_cli;
 mod cli;
@@ -40,6 +41,7 @@ mod policy;
 mod process;
 mod proxy_proto;
 mod quic_sniff;
+mod rate_limit;
 mod raw_sockopt;
 mod reality;
 mod routing;
@@ -48,11 +50,13 @@ mod shadowsocks_outbound;
 mod sockopt;
 mod socks;
 mod splice;
+mod srs;
 mod stats;
 mod tcp_mask;
 mod tproxy_udp;
 mod trojan;
 mod trojan_outbound;
+mod tuic;
 mod tun_inbound;
 mod turn_mask;
 mod vless;
@@ -464,6 +468,7 @@ enum InboundHandler {
     Socks(Arc<vless::Context>, bool, u32),
     Http(Arc<vless::Context>, u32),
     Shadowsocks(Arc<vless::Context>),
+    AnyTls(Arc<vless::Context>),
     Dokodemo(Arc<vless::Context>, Arc<config::DokodemoSettings>),
     VlessXhttp(Arc<xhttp::Handler>),
 }
@@ -477,6 +482,7 @@ async fn run(config: Config, tls: Vec<Option<TlsAcceptors>>) -> Result<(), Strin
     }
     dns::init(config.dns);
     policy::init(config.policy);
+    rate_limit::configure(policy::max_handshakes_per_sec());
     let router = Arc::new(config.router);
     router.init_chained_outbounds(&router);
     router.start_reverse_bridges(router.clone());
@@ -597,6 +603,9 @@ pub(crate) fn select_inbound_handler(
         (InboundProtocol::Shadowsocks, InboundTransport::Tcp | InboundTransport::Kcp(_)) => {
             Ok(InboundHandler::Shadowsocks(ctx))
         }
+        (InboundProtocol::AnyTls, InboundTransport::Tcp | InboundTransport::Kcp(_)) => {
+            Ok(InboundHandler::AnyTls(ctx))
+        }
         (InboundProtocol::Dokodemo, InboundTransport::Tcp | InboundTransport::Kcp(_)) => {
             let settings = inbound
                 .dokodemo
@@ -644,6 +653,9 @@ pub(crate) fn select_inbound_handler(
         (InboundProtocol::Tun, _) => {
             unreachable!("tun is handled above")
         }
+        (InboundProtocol::Tuic, _) => {
+            unreachable!("tuic is handled above")
+        }
         (_, InboundTransport::Xdrive(_)) => {
             unreachable!("xdrive is handled above")
         }
@@ -672,6 +684,12 @@ pub(crate) async fn start_inbound(
     for u in &inbound.hysteria_users {
         stats::get().register_user(&u.email, u.level);
     }
+    for u in &inbound.tuic_users {
+        stats::get().register_user(&u.email, u.level);
+    }
+    for u in &inbound.anytls_users {
+        stats::get().register_user(&u.email, u.level);
+    }
     let ctx = Arc::new(vless::Context {
         tag: inbound.tag.clone(),
         protocol: inbound.protocol.as_xray_name(),
@@ -681,6 +699,8 @@ pub(crate) async fn start_inbound(
         ss_method: RwLock::new(inbound.shadowsocks_top_method.clone()),
         ss_password: RwLock::new(inbound.shadowsocks_top_password.clone()),
         hysteria_users: RwLock::new(inbound.hysteria_users.clone()),
+        tuic_users: RwLock::new(inbound.tuic_users.clone()),
+        anytls_users: RwLock::new(inbound.anytls_users.clone()),
         socks_auth: RwLock::new(Arc::new(inbound.socks_auth.clone())),
         router: router.clone(),
         sniffing: inbound.sniffing.clone(),
@@ -725,6 +745,11 @@ pub(crate) async fn start_inbound(
     if inbound.protocol == InboundProtocol::Tun {
         let settings = inbound.tun.clone().unwrap_or_default();
         let abort = tun_inbound::start(inbound, settings, router).await?;
+        return Ok((ctx, Some(abort), None));
+    }
+
+    if inbound.protocol == InboundProtocol::Tuic {
+        let abort = tuic::start(inbound, ctx.clone(), router).await?;
         return Ok((ctx, Some(abort), None));
     }
 
@@ -1366,6 +1391,10 @@ async fn accept_loop(
                 continue;
             }
         };
+        if is_tcp_stream && !rate_limit::allow(peer.ip()) {
+            crate::log::debug!("rate-limited tcp connection from {}", log::mask(peer));
+            continue;
+        }
         // Where a transparently proxied connection was going, as Xray's TCP hub
         // records it for dokodemo-door followRedirect.
         let original = if is_tcp_stream {
@@ -1761,6 +1790,12 @@ async fn dispatch(
             let (r, w) = tokio::io::split(stream);
             if let Err(e) = Box::pin(trojan::serve(r, w, &ctx, peer, &tls)).await {
                 crate::log::info!("trojan from {} rejected: {e}", log::mask(peer));
+            }
+        }),
+        InboundHandler::AnyTls(ctx) => Box::pin(async move {
+            let (r, w) = tokio::io::split(stream);
+            if let Err(e) = Box::pin(anytls::serve(r, w, &ctx, peer)).await {
+                crate::log::info!("anytls from {} rejected: {e}", log::mask(peer));
             }
         }),
         InboundHandler::TrojanWs(ctx, ws_settings, trusted_xff) => Box::pin(async move {

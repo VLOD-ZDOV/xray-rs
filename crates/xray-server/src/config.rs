@@ -72,6 +72,8 @@ pub enum InboundProtocol {
     Wireguard,
     Masque,
     Tun,
+    Tuic,
+    AnyTls,
 }
 
 impl InboundProtocol {
@@ -88,6 +90,8 @@ impl InboundProtocol {
             Self::Wireguard => "wireguard",
             Self::Masque => "masque",
             Self::Tun => "tun",
+            Self::Tuic => "tuic",
+            Self::AnyTls => "anytls",
         }
     }
 }
@@ -282,6 +286,8 @@ pub struct Inbound {
     pub accept_proxy_protocol: crate::proxy_proto::ProxyProtocolAccept,
     pub tcp_masks: Option<Arc<Vec<crate::tcp_mask::TcpMask>>>,
     pub hysteria_users: Vec<crate::vless::HysteriaUser>,
+    pub tuic_users: Vec<crate::tuic::TuicUser>,
+    pub anytls_users: Vec<crate::anytls::AnyTlsUser>,
     pub hysteria_salamander: Option<String>,
     pub hysteria_gecko: Option<xray_transport::hysteria::gecko::GeckoPacketSize>,
     pub hysteria_udp_idle_timeout: Option<u64>,
@@ -1427,6 +1433,8 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
         "shadowsocks" => InboundProtocol::Shadowsocks,
         "dokodemo-door" | "dokodemo" | "tunnel" => InboundProtocol::Dokodemo,
         "hysteria" => InboundProtocol::Hysteria,
+        "tuic" => InboundProtocol::Tuic,
+        "anytls" => InboundProtocol::AnyTls,
         "tun" => {
             let tun_cfg = crate::tun_inbound::parse(&tag, item)?;
             let sniffing = parse_sniffing(item.get("sniffing").unwrap_or(&Value::Null), &tag)?;
@@ -1453,6 +1461,8 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
                 accept_proxy_protocol: crate::proxy_proto::ProxyProtocolAccept::None,
                 tcp_masks: None,
                 hysteria_users: Vec::new(),
+                tuic_users: Vec::new(),
+                anytls_users: Vec::new(),
                 hysteria_salamander: None,
                 hysteria_gecko: None,
                 hysteria_udp_idle_timeout: None,
@@ -1509,6 +1519,8 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
                 accept_proxy_protocol: crate::proxy_proto::ProxyProtocolAccept::None,
                 tcp_masks: None,
                 hysteria_users: Vec::new(),
+                tuic_users: Vec::new(),
+                anytls_users: Vec::new(),
                 hysteria_salamander: None,
                 hysteria_gecko: None,
                 hysteria_udp_idle_timeout: None,
@@ -1575,6 +1587,8 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
                 accept_proxy_protocol: crate::proxy_proto::ProxyProtocolAccept::None,
                 tcp_masks: None,
                 hysteria_users: Vec::new(),
+                tuic_users: Vec::new(),
+                anytls_users: Vec::new(),
                 hysteria_salamander: None,
                 hysteria_gecko: None,
                 hysteria_udp_idle_timeout: None,
@@ -2146,11 +2160,135 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
         };
 
     let mut hysteria_users = Vec::new();
+    let mut tuic_users = Vec::new();
+    let mut anytls_users = Vec::new();
     let mut hysteria_salamander = None;
     let mut hysteria_gecko = None;
     let mut hysteria_udp_idle_timeout = None;
     let mut hysteria_masq = None;
     let mut has_udphop = false;
+
+    if protocol == InboundProtocol::Tuic {
+        let user_list = {
+            let u = array(settings, "users");
+            if !u.is_empty() {
+                u
+            } else {
+                array(settings, "clients")
+            }
+        };
+        for u in user_list {
+            let uuid_str = {
+                let s = str_field(u, "uuid");
+                if !s.is_empty() {
+                    s
+                } else {
+                    str_field(u, "id")
+                }
+            };
+            if uuid_str.is_empty() {
+                continue;
+            }
+            let uuid = parse_user_id(uuid_str)?;
+            tuic_users.push(crate::tuic::TuicUser {
+                uuid,
+                password: str_field(u, "password").to_owned(),
+                email: str_field(u, "email").to_owned(),
+                level: u.get("level").and_then(Value::as_u64).unwrap_or(0) as u32,
+            });
+        }
+    }
+
+    if protocol == InboundProtocol::AnyTls {
+        let user_list = {
+            let u = array(settings, "users");
+            if !u.is_empty() {
+                u
+            } else {
+                array(settings, "clients")
+            }
+        };
+        for u in user_list {
+            let pass = str_field(u, "password");
+            if pass.is_empty() {
+                continue;
+            }
+            let email = {
+                let e = str_field(u, "email");
+                if !e.is_empty() {
+                    e
+                } else {
+                    str_field(u, "name")
+                }
+            };
+            anytls_users.push(crate::anytls::AnyTlsUser::from_password(
+                pass,
+                email.to_owned(),
+                u.get("level").and_then(Value::as_u64).unwrap_or(0) as u32,
+            ));
+        }
+    }
+
+    if protocol == InboundProtocol::Tuic {
+        let user_list = {
+            let u = array(settings, "users");
+            if !u.is_empty() {
+                u
+            } else {
+                array(settings, "clients")
+            }
+        };
+        for u in user_list {
+            let uuid_str = {
+                let s = str_field(u, "uuid");
+                if !s.is_empty() {
+                    s
+                } else {
+                    str_field(u, "id")
+                }
+            };
+            if uuid_str.is_empty() {
+                continue;
+            }
+            let uuid = parse_user_id(uuid_str)?;
+            tuic_users.push(crate::tuic::TuicUser {
+                uuid,
+                password: str_field(u, "password").to_owned(),
+                email: str_field(u, "email").to_owned(),
+                level: u.get("level").and_then(Value::as_u64).unwrap_or(0) as u32,
+            });
+        }
+    }
+
+    if protocol == InboundProtocol::AnyTls {
+        let user_list = {
+            let u = array(settings, "users");
+            if !u.is_empty() {
+                u
+            } else {
+                array(settings, "clients")
+            }
+        };
+        for u in user_list {
+            let pass = str_field(u, "password");
+            if pass.is_empty() {
+                continue;
+            }
+            let email = {
+                let e = str_field(u, "email");
+                if !e.is_empty() {
+                    e
+                } else {
+                    str_field(u, "name")
+                }
+            };
+            anytls_users.push(crate::anytls::AnyTlsUser::from_password(
+                pass,
+                email.to_owned(),
+                u.get("level").and_then(Value::as_u64).unwrap_or(0) as u32,
+            ));
+        }
+    }
 
     if is_hysteria {
         let users_arr = array(settings, "users");
@@ -2272,6 +2410,8 @@ fn parse_inbound(item: &Value, tag: String) -> Result<Option<Inbound>, String> {
         accept_proxy_protocol,
         tcp_masks,
         hysteria_users,
+        tuic_users,
+        anytls_users,
         hysteria_salamander,
         hysteria_gecko,
         hysteria_udp_idle_timeout,

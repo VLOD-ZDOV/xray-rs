@@ -183,11 +183,24 @@ impl Stats {
         let user_policy = crate::policy::for_level(level);
         let mut traffic = Traffic::default();
         if !email.is_empty() {
-            if user_policy.stats_user_uplink || p.user_uplink {
+            let need_quota = user_policy.traffic_limit_bytes > 0;
+            if user_policy.stats_user_uplink || p.user_uplink || need_quota {
                 traffic.push_up(self.counter_parts("user", email, "uplink"));
             }
-            if user_policy.stats_user_downlink || p.user_downlink {
+            if user_policy.stats_user_downlink || p.user_downlink || need_quota {
                 traffic.push_down(self.counter_parts("user", email, "downlink"));
+            }
+            if need_quota {
+                let up_c = self.counter_parts("user", email, "uplink");
+                let down_c = self.counter_parts("user", email, "downlink");
+                traffic.quota = Some(Arc::new(QuotaTracker {
+                    up: up_c,
+                    down: down_c,
+                    limit: i64::try_from(user_policy.traffic_limit_bytes).unwrap_or(i64::MAX),
+                    inbound: inbound.to_owned(),
+                    email: email.to_owned(),
+                    revoked: std::sync::atomic::AtomicBool::new(false),
+                }));
             }
         }
         if !inbound.is_empty() {
@@ -257,6 +270,19 @@ impl Stats {
             return Ok(None);
         }
         let user_policy = crate::policy::for_level(level);
+        if user_policy.traffic_limit_bytes > 0 {
+            let up = self
+                .get_counter(&format!("user>>>{email}>>>traffic>>>uplink"), false)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let down = self
+                .get_counter(&format!("user>>>{email}>>>traffic>>>downlink"), false)
+                .unwrap_or(0)
+                .max(0) as u64;
+            if up.saturating_add(down) >= user_policy.traffic_limit_bytes {
+                return Err("user traffic quota exceeded");
+            }
+        }
         let enforce_limits = user_policy.max_ips > 0 || user_policy.max_connections > 0;
         let track_online =
             self.policy.enabled && (user_policy.stats_user_online || self.policy.user_online);
@@ -365,6 +391,35 @@ impl Drop for OnlineGuard {
     }
 }
 
+struct QuotaTracker {
+    up: Arc<AtomicI64>,
+    down: Arc<AtomicI64>,
+    limit: i64,
+    inbound: String,
+    email: String,
+    revoked: std::sync::atomic::AtomicBool,
+}
+
+impl QuotaTracker {
+    fn check(&self) {
+        if self.revoked.load(Ordering::Relaxed) {
+            return;
+        }
+        let total = self
+            .up
+            .load(Ordering::Relaxed)
+            .saturating_add(self.down.load(Ordering::Relaxed));
+        if total >= self.limit && !self.revoked.swap(true, Ordering::Relaxed) {
+            crate::log::info!(
+                "user {} exceeded traffic quota ({} bytes), revoking active sessions",
+                self.email,
+                self.limit
+            );
+            crate::vless::revoke_user(&self.inbound, &self.email);
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Traffic {
     up: [Option<Arc<AtomicI64>>; 3],
@@ -372,6 +427,7 @@ pub struct Traffic {
     down: [Option<Arc<AtomicI64>>; 3],
     down_len: usize,
     access_close: Option<Arc<crate::log::AccessCloseGuard>>,
+    quota: Option<Arc<QuotaTracker>>,
 }
 
 impl Traffic {
@@ -401,6 +457,9 @@ impl Traffic {
         for c in self.up[..self.up_len].iter().flatten() {
             c.fetch_add(bytes as i64, Ordering::Relaxed);
         }
+        if let Some(q) = &self.quota {
+            q.check();
+        }
     }
 
     pub fn down(&self, bytes: usize) {
@@ -409,6 +468,9 @@ impl Traffic {
         }
         for c in self.down[..self.down_len].iter().flatten() {
             c.fetch_add(bytes as i64, Ordering::Relaxed);
+        }
+        if let Some(q) = &self.quota {
+            q.check();
         }
     }
 }

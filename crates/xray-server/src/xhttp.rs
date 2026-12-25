@@ -1690,6 +1690,8 @@ mod tests {
             ss_method: std::sync::RwLock::new(None),
             ss_password: std::sync::RwLock::new(None),
             hysteria_users: std::sync::RwLock::new(Vec::new()),
+            tuic_users: std::sync::RwLock::new(Vec::new()),
+            anytls_users: std::sync::RwLock::new(Vec::new()),
             socks_auth: std::sync::RwLock::new(Arc::new(
                 xray_proxy::inbound::SocksInboundAuth::NoAuth,
             )),

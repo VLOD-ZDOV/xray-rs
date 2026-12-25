@@ -23,6 +23,8 @@ pub struct PolicySettings {
     pub max_connections: usize,
     /// Opt-in per-connection speed limit in bytes/sec (0 = unlimited).
     pub speed_limit_bytes_per_sec: u64,
+    /// Opt-in per-user total traffic quota in bytes (0 = unlimited).
+    pub traffic_limit_bytes: u64,
 }
 
 impl Default for PolicySettings {
@@ -39,6 +41,7 @@ impl Default for PolicySettings {
             max_ips: 0,
             max_connections: 0,
             speed_limit_bytes_per_sec: 0,
+            traffic_limit_bytes: 0,
         }
     }
 }
@@ -47,6 +50,7 @@ impl Default for PolicySettings {
 pub struct PolicyManager {
     levels: HashMap<u32, PolicySettings>,
     default_policy: PolicySettings,
+    pub max_handshakes_per_sec: u32,
 }
 
 impl PolicyManager {
@@ -107,9 +111,18 @@ impl PolicyManager {
                     if let Some(kbps) = val.get("speedLimitKbps").and_then(Value::as_u64) {
                         settings.speed_limit_bytes_per_sec = kbps.saturating_mul(1024);
                     }
+                    if let Some(limit) = val.get("trafficLimitBytes").and_then(Value::as_u64) {
+                        settings.traffic_limit_bytes = limit;
+                    }
                     mgr.levels.insert(lvl, settings);
                 }
             }
+        }
+        if let Some(v) = root
+            .pointer("/policy/system/maxHandshakesPerSec")
+            .and_then(Value::as_u64)
+        {
+            mgr.max_handshakes_per_sec = u32::try_from(v).unwrap_or(u32::MAX);
         }
         mgr
     }
@@ -132,6 +145,9 @@ pub fn init(manager: PolicyManager) {
         if let Some(existing) = lock.as_mut() {
             existing.levels.extend(manager.levels);
             existing.default_policy = manager.default_policy;
+            if manager.max_handshakes_per_sec > 0 {
+                existing.max_handshakes_per_sec = manager.max_handshakes_per_sec;
+            }
         } else {
             *lock = Some(manager);
         }
@@ -157,6 +173,15 @@ pub fn for_level(level: u32) -> PolicySettings {
 
 pub fn get() -> PolicySettings {
     for_level(0)
+}
+
+pub fn max_handshakes_per_sec() -> u32 {
+    if let Ok(lock) = POLICY_MANAGER.read() {
+        if let Some(mgr) = lock.as_ref() {
+            return mgr.max_handshakes_per_sec;
+        }
+    }
+    0
 }
 
 #[cfg(test)]

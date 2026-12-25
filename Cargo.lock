@@ -3429,6 +3429,7 @@ dependencies = [
  "xray-quinn",
  "xray-quinn-proto",
  "xray-routing",
+ "xray-smoltcp",
  "xray-transport",
  "xray-vless-encryption",
  "xray-wireguard",

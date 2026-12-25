@@ -18,14 +18,14 @@ The server crate and every workspace crate it is built from (`xray-config`,
 
 | Area | Supported |
 |---|---|
-| Inbound protocols | VLESS (including XTLS Vision, VLESS encryption and `reverse`), VMess (AEAD), Trojan, Shadowsocks (AEAD and 2022, multi-user), Hysteria2, WireGuard, MASQUE, TUN (Xray 26 + opt-in `fd`/`autoRoute`/`strictRoute`/ICMP echo/Full Cone UDP), SOCKS 5/4a and HTTP proxy (`mixed`, with keep-alive), dokodemo-door / `tunnel` (including `followRedirect`) |
+| Inbound protocols | VLESS (including XTLS Vision, VLESS encryption and `reverse`), VMess (AEAD), Trojan, Shadowsocks (AEAD and 2022, multi-user), Hysteria2, **TUIC v5**, **AnyTLS**, WireGuard, MASQUE, TUN (Xray 26 + userspace `smoltcp` TCP stack, Full Cone UDP, ICMPv4 echo, `fd`/`autoRoute`/`strictRoute`), SOCKS 5/4a and HTTP proxy (`mixed`, with keep-alive), dokodemo-door / `tunnel` (including `followRedirect`) |
 | Security | TLS (`minVersion`, `maxVersion`, `cipherSuites`, `rejectUnknownSni`, certificate reload, `usage`, `ocspStapling`), REALITY (dest mirroring and padding, `mldsa65Seed`), or plain behind nginx |
 | Transports | XHTTP over HTTP/1.1, HTTP/2 (`h2Params`) and HTTP/3 (packet-up, stream-up, stream-one, packet-down, Xray 26 obfuscation settings, `responseHeaders`, `downloadSettings`), Hysteria2 (`brutal` congestion), raw TCP (including `header: http` and Linux zero-copy `splice`), WebSocket (with early data), HTTPUpgrade, gRPC (gun and multi mode), mKCP, `masque`, `xdrive` (`local`, `s3`, `google-drive`, `template`); Unix domain socket inbound `listen` (`/path`, `@abstract`); `acceptProxyProtocol`; `sockopt` (`mark`, `interface`, `tcpFastOpen`, keepalive, `tcpCongestion`, `tcpUserTimeout`, `tcpMaxSeg`, `tcpWindowClamp`, `customSockopt`, `v6only`, `tcpMptcp`, `tproxy`, `trustedXForwardedFor`, `happyEyeballs`); `finalmask` (`fragment`, `noise`, `header-custom`, `sudoku`, `xmc` on TCP, `turn`, `xdns`, `xicmp`, `salamander`, `udphop`, `mkcp-legacy`, `quicParams` on UDP) |
 | VLESS / Trojan | TCP, UDP, Mux.Cool and XUDP; `fallbacks` by `name`, `alpn` and `path` with PROXY protocol v1/v2 |
 | Sniffing | `destOverride` `http`, `tls`, `quic`, `fakedns`; `routeOnly`, `metadataOnly`, `domainsExcluded`, `ipsExcluded` (including `geosite:`, `geoip:` and `ext:`) |
 | Outbound | `freedom` / `direct` (every `domainStrategy`, `fragment`, `noises`, `redirect`), `blackhole` / `block`, `wireguard` (Cloudflare WARP), `socks`, `vless` (raw, WS, gRPC, XHTTP, mKCP, TLS, REALITY), `vmess`, `trojan`, `shadowsocks`, `hysteria`, `masque` (`warp`, `xmux`, `remoteDNS`), `http`, `dns` (`rules`, `nonIPQuery`, `blockTypes`), `loopback`; `sockopt` on every outbound, `sendThrough`, `proxySettings`, `mux`; balancers (`random`, `roundRobin`, `leastPing`, `leastLoad`) with `observatory` and `burstObservatory` |
-| Routing | `domain`, `geosite`, `ip`, `geoip`, `port`, `network`, `inboundTag`, `user`, `source`, `sourcePort`, `localPort`, `localIP`, `protocol`, `attrs`, `vlessRoute`, `process`, `webhook`, `balancerTag`; `domainStrategy` AsIs, IPIfNonMatch, IPOnDemand |
-| DNS and policy | built-in `dns` section (servers, `hosts`, `queryStrategy`), `fakedns`, background `geodata` cron/HTTPS auto-updater; `policy` levels (timeouts, `bufferSize`, per-user stats, online tracking, and opt-in `maxIps`/`maxConnections`/`speedLimitKbps`) |
+| Routing | `domain`, `geosite`, `ip`, `geoip`, sing-box binary **`ruleSet` (`.srs` v1–v3)**, `port`, `network`, `inboundTag`, `user`, `source`, `sourcePort`, `localPort`, `localIP`, `protocol`, `attrs`, `vlessRoute`, `process`, `webhook`, `balancerTag`; `domainStrategy` AsIs, IPIfNonMatch, IPOnDemand |
+| DNS and policy | built-in `dns` section (servers, `hosts`, `queryStrategy`), `fakedns`, background `geodata` cron/HTTPS auto-updater; `policy` levels (timeouts, `bufferSize`, per-user stats, online tracking, opt-in `maxIps`/`maxConnections`/`speedLimitKbps`/`trafficLimitBytes`, and `policy.system.maxHandshakesPerSec` pre-auth rate limiter) |
 | 3x-ui | `-c`, `run -test -c`, `-version`; gRPC `StatsService`, `HandlerService` (users for VLESS, VMess, Trojan, Shadowsocks, Hysteria and SOCKS with live connection revocation on `RemoveUser`/`RemoveInbound`, dynamic `AddInbound` with TLS, REALITY, WS, HTTPUpgrade and gRPC, `RemoveInbound`, `AddOutbound`, `RemoveOutbound`), `RoutingService`, `LoggerService`, `ObservatoryService`; the `log` section (`loglevel`, `access`, `error`, `maskAddress`, `dnsLog`, `accessBytes`); `metrics` (`/debug/vars` and Prometheus `/metrics`); `version` |
 | CLI | `run`, `-test`, `-c` (repeatable), `-confdir`, `-format`, `-dump`, `-version`, `-h`, `uuid`, `x25519`, `wg`, `mldsa65`, `mlkem768`, `vlessenc`, `tls` (`cert`, `ech`, `hash`, `ping`), `base64`, `api`, `test-route` |
 
@@ -44,8 +44,8 @@ WireGuard peer and `xray api` client.
   `uint16` and listens on a different port, which hides operator typos.
 - `AlterOutbound` with no operation returns a gRPC status; official Xray panics
   on that request.
-- `AddInbound` accepts only plain TCP VLESS, VMess and Trojan inbounds with
-  plain user accounts. TLS, REALITY, fallbacks, VLESS encryption, shadowsocks,
+- `AddInbound` supports VLESS, VMess and Trojan with plain TCP, WebSocket,
+  HTTPUpgrade, gRPC, TLS and REALITY. Fallbacks, VLESS encryption, Shadowsocks,
   SOCKS, HTTP, dokodemo and Hysteria settings are refused with an error instead
   of being dropped; 3x-ui restarts the core with the full JSON config in that
   case.

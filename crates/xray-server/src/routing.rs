@@ -1722,6 +1722,7 @@ pub struct Rule {
     pub vless_routes: Vec<(u32, u32)>,
     pub local_ip: Option<RoutingRule>,
     pub process: Option<crate::process::ProcessMatcher>,
+    pub rule_sets: Vec<Arc<crate::srs::SrsRuleSet>>,
     pub webhook: Option<Arc<WebhookNotifier>>,
 }
 
@@ -2951,7 +2952,7 @@ pub fn parse_single_rule(raw: &Value, asset_dirs: &[PathBuf]) -> Result<Rule, St
         RuleTarget::Balancer(t) => format!("balancer:{t}"),
     };
     // Xray's conditions; a rule left only with fields it ignores fails there.
-    const CONDITIONS: [&str; 17] = [
+    const CONDITIONS: [&str; 18] = [
         "domain",
         "domains",
         "ip",
@@ -2969,6 +2970,7 @@ pub fn parse_single_rule(raw: &Value, asset_dirs: &[PathBuf]) -> Result<Rule, St
         "localPort",
         "process",
         "localOS",
+        "ruleSet",
     ];
     if !rule.keys().any(|k| CONDITIONS.contains(&k.as_str())) {
         return Err("this rule has no effective fields".into());
@@ -3010,6 +3012,12 @@ pub fn parse_single_rule(raw: &Value, asset_dirs: &[PathBuf]) -> Result<Rule, St
     } else {
         None
     };
+    let rule_set_paths = take_strings(&mut rule, "ruleSet");
+    let mut rule_sets = Vec::with_capacity(rule_set_paths.len());
+    for p in rule_set_paths {
+        let p = p.strip_prefix("srs:").unwrap_or(&p);
+        rule_sets.push(crate::srs::SrsRuleSet::load(p, asset_dirs)?);
+    }
     let webhook = if let Some(wh) = rule.remove("webhook").and_then(|v| match v {
         Value::Object(map) => Some(map),
         _ => None,
@@ -3105,6 +3113,7 @@ pub fn parse_single_rule(raw: &Value, asset_dirs: &[PathBuf]) -> Result<Rule, St
         vless_routes,
         local_ip: helper_local_ip.map(|i| parsed_rules[i].clone()),
         process,
+        rule_sets,
         webhook,
     })
 }
@@ -3233,6 +3242,7 @@ impl Rule {
                 info.as_ref()
                     .is_some_and(|p| matcher.matches(p.pid, &p.name, &p.abs_path))
             })
+            && (self.rule_sets.is_empty() || self.rule_sets.iter().any(|rs| rs.matches(q, ip)))
     }
 }
 

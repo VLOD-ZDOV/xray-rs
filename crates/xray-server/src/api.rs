@@ -1050,6 +1050,8 @@ fn inbound_proxy_type_name(protocol: InboundProtocol) -> &'static str {
         InboundProtocol::Wireguard => "xray.proxy.wireguard.DeviceConfig",
         InboundProtocol::Masque => "xray.proxy.masque.ServerConfig",
         InboundProtocol::Tun => "xray.proxy.tun.Config",
+        InboundProtocol::Tuic => "xray.proxy.tuic.ServerConfig",
+        InboundProtocol::AnyTls => "xray.proxy.anytls.ServerConfig",
     }
 }
 
@@ -3188,6 +3190,8 @@ async fn handle_handler(
                 accept_proxy_protocol,
                 tcp_masks: None,
                 hysteria_users: Vec::new(),
+                tuic_users: Vec::new(),
+                anytls_users: Vec::new(),
                 hysteria_salamander: None,
                 hysteria_gecko: None,
                 hysteria_udp_idle_timeout: None,
@@ -3840,6 +3844,8 @@ mod tests {
             port: 1234,
             users: std::sync::RwLock::new(Vec::new()),
             hysteria_users: std::sync::RwLock::new(Vec::new()),
+            tuic_users: std::sync::RwLock::new(Vec::new()),
+            anytls_users: std::sync::RwLock::new(Vec::new()),
             socks_auth: std::sync::RwLock::new(Arc::new(
                 xray_proxy::inbound::SocksInboundAuth::NoAuth,
             )),
@@ -4272,6 +4278,8 @@ mod tests {
                 testseed: xray_proxy::vless::DEFAULT_VISION_SEED,
             }]),
             hysteria_users: std::sync::RwLock::new(Vec::new()),
+            tuic_users: std::sync::RwLock::new(Vec::new()),
+            anytls_users: std::sync::RwLock::new(Vec::new()),
             socks_auth: std::sync::RwLock::new(Arc::new(
                 xray_proxy::inbound::SocksInboundAuth::NoAuth,
             )),
@@ -4365,6 +4373,8 @@ mod tests {
             accept_proxy_protocol: crate::proxy_proto::ProxyProtocolAccept::None,
             tcp_masks: None,
             hysteria_users: Vec::new(),
+            tuic_users: Vec::new(),
+            anytls_users: Vec::new(),
             hysteria_salamander: None,
             hysteria_gecko: None,
             hysteria_udp_idle_timeout: None,
@@ -4484,6 +4494,8 @@ mod tests {
             port: 1080,
             users: std::sync::RwLock::new(Vec::new()),
             hysteria_users: std::sync::RwLock::new(Vec::new()),
+            tuic_users: std::sync::RwLock::new(Vec::new()),
+            anytls_users: std::sync::RwLock::new(Vec::new()),
             socks_auth: std::sync::RwLock::new(Arc::new(
                 xray_proxy::inbound::SocksInboundAuth::NoAuth,
             )),
