@@ -1722,7 +1722,7 @@ pub struct Rule {
     pub vless_routes: Vec<(u32, u32)>,
     pub local_ip: Option<RoutingRule>,
     pub process: Option<crate::process::ProcessMatcher>,
-    pub rule_sets: Vec<Arc<crate::srs::SrsRuleSet>>,
+    pub rule_sets: Vec<crate::srs::SrsHandle>,
     pub webhook: Option<Arc<WebhookNotifier>>,
 }
 
@@ -2070,10 +2070,40 @@ impl Router {
             balancers.insert(balancer.tag.clone(), Arc::new(balancer));
         }
 
+        let mut named_rule_sets: HashMap<String, crate::srs::SrsHandle> = HashMap::new();
+        let cache_dir = asset_dirs.first().cloned();
+        for (index, raw_rs) in array(&routing, "ruleSets").iter().enumerate() {
+            let tag = str_field(raw_rs, "tag");
+            if tag.is_empty() {
+                return Err(format!("routing.ruleSets[{index}]: missing tag"));
+            }
+            let kind = str_field(raw_rs, "type").to_ascii_lowercase();
+            let url = str_field(raw_rs, "url");
+            let path = str_field(raw_rs, "path");
+            let handle = if kind == "remote" || !url.is_empty() {
+                let interval = crate::srs::parse_update_interval(
+                    raw_rs
+                        .get("updateInterval")
+                        .or_else(|| raw_rs.get("update_interval")),
+                );
+                crate::srs::SrsHandle::remote(tag, url, interval, cache_dir.clone())
+                    .map_err(|e| format!("routing.ruleSets[{index}]: {e}"))?
+            } else if !path.is_empty() {
+                let rs = crate::srs::SrsRuleSet::load(path, asset_dirs)
+                    .map_err(|e| format!("routing.ruleSets[{index}]: {e}"))?;
+                crate::srs::SrsHandle::from_static(rs)
+            } else {
+                return Err(format!(
+                    "routing.ruleSets[{index}]: needs \"path\" (local) or \"url\" (remote)"
+                ));
+            };
+            named_rule_sets.insert(tag.to_owned(), handle);
+        }
+
         let mut rules = Vec::new();
         let mut sniff = false;
         for (index, raw) in array(&routing, "rules").iter().enumerate() {
-            let rule = parse_single_rule(raw, asset_dirs)
+            let rule = parse_single_rule_with_sets(raw, asset_dirs, &named_rule_sets)
                 .map_err(|e| format!("routing.rules[{index}]: {e}"))?;
             match &rule.target {
                 RuleTarget::Outbound(tag) => {
@@ -2196,6 +2226,53 @@ impl Router {
             route_cache: std::sync::RwLock::new(RouteCache::new()),
             routing_stats: tokio::sync::broadcast::channel(256).0,
         })
+    }
+
+    pub fn reload_from(&self, next: Router) -> usize {
+        let new_rules = next
+            .rules
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rules_count = new_rules.len();
+        let new_outbounds = next
+            .outbounds
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new_default = next
+            .default_tag
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new_final = next
+            .final_rules
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let new_has_sp = next
+            .has_source_port
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        *self
+            .rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_rules;
+        *self
+            .outbounds
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_outbounds;
+        *self
+            .default_tag
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_default;
+        *self
+            .final_rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = new_final;
+        self.has_source_port
+            .store(new_has_sp, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .route_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = RouteCache::new();
+        rules_count
     }
 
     pub fn get_or_create_reverse_portal(&self, tag: &str) -> Arc<crate::mux::ReversePortal> {
@@ -2931,6 +3008,14 @@ fn is_private_server_address(address: &str) -> bool {
 }
 
 pub fn parse_single_rule(raw: &Value, asset_dirs: &[PathBuf]) -> Result<Rule, String> {
+    parse_single_rule_with_sets(raw, asset_dirs, &HashMap::new())
+}
+
+fn parse_single_rule_with_sets(
+    raw: &Value,
+    asset_dirs: &[PathBuf],
+    named_rule_sets: &HashMap<String, crate::srs::SrsHandle>,
+) -> Result<Rule, String> {
     let Some(object) = raw.as_object() else {
         return Err("routing rule must be an object".into());
     };
@@ -3014,9 +3099,24 @@ pub fn parse_single_rule(raw: &Value, asset_dirs: &[PathBuf]) -> Result<Rule, St
     };
     let rule_set_paths = take_strings(&mut rule, "ruleSet");
     let mut rule_sets = Vec::with_capacity(rule_set_paths.len());
+    let cache_dir = asset_dirs.first().cloned();
     for p in rule_set_paths {
+        if let Some(named) = named_rule_sets.get(&p) {
+            rule_sets.push(named.clone());
+            continue;
+        }
         let p = p.strip_prefix("srs:").unwrap_or(&p);
-        rule_sets.push(crate::srs::SrsRuleSet::load(p, asset_dirs)?);
+        if p.starts_with("https://") {
+            rule_sets.push(crate::srs::SrsHandle::remote(
+                "",
+                p,
+                std::time::Duration::from_secs(24 * 3600),
+                cache_dir.clone(),
+            )?);
+        } else {
+            let rs = crate::srs::SrsRuleSet::load(p, asset_dirs)?;
+            rule_sets.push(crate::srs::SrsHandle::from_static(rs));
+        }
     }
     let webhook = if let Some(wh) = rule.remove("webhook").and_then(|v| match v {
         Value::Object(map) => Some(map),

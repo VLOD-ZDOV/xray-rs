@@ -1357,6 +1357,73 @@ impl InboundManager {
         );
     }
 
+    /// Hot-reloads user lists on all active inbounds matching by tag without
+    /// restarting listeners or dropping surviving sessions. Users removed from
+    /// an inbound are revoked cleanly.
+    pub fn reload_users(&self, new_inbounds: &[Inbound]) -> usize {
+        let mut updated = 0usize;
+        let mut map = self
+            .inbounds
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for new_in in new_inbounds {
+            let Some(entry) = map.get_mut(&new_in.tag) else {
+                continue;
+            };
+            for u in &new_in.users {
+                crate::stats::get().register_user(&u.email, u.level);
+            }
+            for u in &new_in.shadowsocks_users {
+                crate::stats::get().register_user(&u.email, u.level);
+            }
+            for u in &new_in.hysteria_users {
+                crate::stats::get().register_user(&u.email, u.level);
+            }
+            for u in &new_in.tuic_users {
+                crate::stats::get().register_user(&u.email, u.level);
+            }
+            for u in &new_in.anytls_users {
+                crate::stats::get().register_user(&u.email, u.level);
+            }
+            let removed = entry.ctx.replace_users(new_in.users.clone());
+            for email in removed {
+                crate::vless::revoke_user(&new_in.tag, &email);
+            }
+            *entry
+                .ctx
+                .ss_users
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                new_in.shadowsocks_users.clone();
+            entry
+                .ctx
+                .ss_users_version
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *entry
+                .ctx
+                .hysteria_users
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = new_in.hysteria_users.clone();
+            *entry
+                .ctx
+                .tuic_users
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = new_in.tuic_users.clone();
+            *entry
+                .ctx
+                .anytls_users
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = new_in.anytls_users.clone();
+            entry.inbound.users = new_in.users.clone();
+            entry.inbound.shadowsocks_users = new_in.shadowsocks_users.clone();
+            entry.inbound.hysteria_users = new_in.hysteria_users.clone();
+            entry.inbound.tuic_users = new_in.tuic_users.clone();
+            entry.inbound.anytls_users = new_in.anytls_users.clone();
+            updated += 1;
+        }
+        updated
+    }
+
     pub fn configs(&self) -> Vec<InboundHandlerConfig> {
         let map = self
             .inbounds

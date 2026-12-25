@@ -293,7 +293,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(config, tls)) {
+    match runtime.block_on(run(config, tls, resolved_paths)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail_runtime(e),
     }
@@ -473,7 +473,11 @@ enum InboundHandler {
     VlessXhttp(Arc<xhttp::Handler>),
 }
 
-async fn run(config: Config, tls: Vec<Option<TlsAcceptors>>) -> Result<(), String> {
+async fn run(
+    config: Config,
+    tls: Vec<Option<TlsAcceptors>>,
+    config_paths: Vec<String>,
+) -> Result<(), String> {
     start_ocsp_stapling();
     crate::log::info!("xray-rs {} started", env!("CARGO_PKG_VERSION"));
     stats::init(config.stats);
@@ -516,18 +520,22 @@ async fn run(config: Config, tls: Vec<Option<TlsAcceptors>>) -> Result<(), Strin
         api::serve(
             addr,
             config.api_services,
-            inbound_manager,
+            inbound_manager.clone(),
             router.clone(),
             config.observatory.clone(),
         )
         .await?;
     }
-    shutdown_signal().await;
+    shutdown_signal(config_paths, router, inbound_manager).await;
     Ok(())
 }
 
 #[cfg(unix)]
-async fn shutdown_signal() {
+async fn shutdown_signal(
+    config_paths: Vec<String>,
+    router: Arc<Router>,
+    inbound_manager: Arc<api::InboundManager>,
+) {
     use tokio::signal::unix::{signal, SignalKind};
 
     let (mut interrupt, mut terminate) = match (
@@ -540,14 +548,48 @@ async fn shutdown_signal() {
             return;
         }
     };
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
+    let mut hangup = signal(SignalKind::hangup()).ok();
+    loop {
+        tokio::select! {
+            _ = interrupt.recv() => break,
+            _ = terminate.recv() => break,
+            _ = async {
+                match hangup.as_mut() {
+                    Some(h) => { h.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if config_paths.is_empty() || config_paths.iter().any(|p| p == "stdin:") {
+                    crate::log::warn!("SIGHUP ignored: config was not loaded from files");
+                    continue;
+                }
+                match config::load_merged(&config_paths) {
+                    Ok((new_cfg, _)) => {
+                        policy::init(new_cfg.policy);
+                        rate_limit::configure(policy::max_handshakes_per_sec());
+                        let rules_n = router.reload_from(new_cfg.router);
+                        let inbounds_n = inbound_manager.reload_users(&new_cfg.inbounds);
+                        crate::log::info!(
+                            "config reloaded via SIGHUP: {rules_n} routing rules, {inbounds_n} inbounds updated"
+                        );
+                    }
+                    Err(e) => {
+                        crate::log::warn!(
+                            "SIGHUP reload failed (keeping current config): {e}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
 #[cfg(not(unix))]
-async fn shutdown_signal() {
+async fn shutdown_signal(
+    _config_paths: Vec<String>,
+    _router: Arc<Router>,
+    _inbound_manager: Arc<api::InboundManager>,
+) {
     let _ = tokio::signal::ctrl_c().await;
 }
 

@@ -759,6 +759,24 @@ impl Context {
         users
     }
 
+    /// Replaces the inbound user list atomically, invalidating derived caches
+    /// and returning any non-empty emails removed by the update.
+    pub fn replace_users(&self, new_users: Vec<User>) -> Vec<String> {
+        let mut users = self.users_mut();
+        let new_emails: std::collections::HashSet<String> = new_users
+            .iter()
+            .filter(|u| !u.email.is_empty())
+            .map(|u| u.email.to_ascii_lowercase())
+            .collect();
+        let removed: Vec<String> = users
+            .iter()
+            .filter(|u| !u.email.is_empty() && !new_emails.contains(&u.email.to_ascii_lowercase()))
+            .map(|u| u.email.clone())
+            .collect();
+        *users = new_users;
+        removed
+    }
+
     pub fn user_lookup(&self, users: &[User]) -> Arc<UserLookupIndex> {
         if let Some(existing) = self
             .user_index

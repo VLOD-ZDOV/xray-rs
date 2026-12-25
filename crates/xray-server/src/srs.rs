@@ -10,6 +10,7 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
+use std::time::Duration;
 
 use flate2::read::ZlibDecoder;
 use regex::Regex;
@@ -49,6 +50,154 @@ const ITEM_FINAL: u8 = 0xFF;
 
 static SRS_CACHE: LazyLock<RwLock<HashMap<PathBuf, Arc<SrsRuleSet>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Thread-safe handle to a static or auto-updating remote `.srs` rule-set.
+#[derive(Debug, Clone)]
+pub struct SrsHandle {
+    inner: Arc<RwLock<Arc<SrsRuleSet>>>,
+}
+
+impl SrsHandle {
+    pub fn from_static(rs: Arc<SrsRuleSet>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(rs)),
+        }
+    }
+
+    pub fn matches(&self, query: &Query<'_>, ip: Option<IpAddr>) -> bool {
+        let current = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        current.matches(query, ip)
+    }
+
+    /// Creates a handle backed by a remote `https://` `.srs` URL with optional
+    /// disk caching and periodic background refresh. If a cached file exists on
+    /// disk it is loaded immediately; otherwise starts empty until the first
+    /// download completes. Safe to call during `-test` (no network I/O outside
+    /// a running Tokio runtime).
+    pub fn remote(
+        tag: &str,
+        url: &str,
+        update_interval: Duration,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        if !url.starts_with("https://") {
+            return Err(format!("srs remote ruleSet {tag:?}: URL must use https://"));
+        }
+        let cache_file = cache_dir.as_ref().map(|d| d.join(cache_filename(tag, url)));
+        let initial = cache_file
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|raw| SrsRuleSet::decode(&raw).ok())
+            .map(Arc::new)
+            .unwrap_or_else(|| {
+                Arc::new(SrsRuleSet {
+                    version: 3,
+                    rules: Vec::new(),
+                })
+            });
+
+        let inner = Arc::new(RwLock::new(initial));
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let inner_bg = Arc::clone(&inner);
+            let tag_s = tag.to_owned();
+            let url_s = url.to_owned();
+            let interval = update_interval.max(Duration::from_secs(60));
+            rt.spawn(async move {
+                loop {
+                    match crate::geodata_updater::download_https(&url_s).await {
+                        Ok(raw) => match SrsRuleSet::decode(&raw) {
+                            Ok(parsed) => {
+                                let rules_n = parsed.rules.len();
+                                *inner_bg
+                                    .write()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Arc::new(parsed);
+                                if let Some(dir) = &cache_dir {
+                                    let fname = cache_filename(&tag_s, &url_s);
+                                    let _ = crate::geodata_updater::write_atomic(dir, &fname, &raw);
+                                }
+                                crate::log::info!(
+                                    "srs: updated remote ruleSet {tag_s:?} ({rules_n} rules)"
+                                );
+                            }
+                            Err(e) => {
+                                crate::log::warn!(
+                                    "srs: failed to decode remote ruleSet {tag_s:?}: {e}"
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            crate::log::warn!("srs: failed to fetch remote ruleSet {tag_s:?}: {e}");
+                        }
+                    }
+                    tokio::time::sleep(interval).await;
+                }
+            });
+        }
+        Ok(Self { inner })
+    }
+}
+
+fn cache_filename(tag: &str, url: &str) -> String {
+    let base: String = if !tag.is_empty() {
+        tag.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    } else {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in url.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("remote_{h:016x}")
+    };
+    format!("{base}.srs")
+}
+
+/// Parses a sing-box style duration like `"24h"`, `"30m"`, `"1d"`, `"3600s"`, or integer seconds.
+pub fn parse_update_interval(val: Option<&serde_json::Value>) -> Duration {
+    const DEFAULT_SECS: u64 = 24 * 3600;
+    let Some(v) = val else {
+        return Duration::from_secs(DEFAULT_SECS);
+    };
+    if let Some(secs) = v.as_u64() {
+        return Duration::from_secs(secs.max(60));
+    }
+    let Some(s) = v.as_str() else {
+        return Duration::from_secs(DEFAULT_SECS);
+    };
+    let s = s.trim();
+    if let Ok(secs) = s.parse::<u64>() {
+        return Duration::from_secs(secs.max(60));
+    }
+    let (num_str, mult) = if let Some(n) = s.strip_suffix('d') {
+        (n, 86400u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60u64)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1u64)
+    } else {
+        return Duration::from_secs(DEFAULT_SECS);
+    };
+    num_str
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|n| Duration::from_secs(n.saturating_mul(mult).max(60)))
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_SECS))
+}
 
 #[derive(Debug)]
 pub struct SrsRuleSet {
@@ -842,5 +991,60 @@ mod tests {
         let mut q_wrong_port = q_match;
         q_wrong_port.port = 80;
         assert!(!rs.matches(&q_wrong_port, q_wrong_port.ip));
+    }
+
+    #[test]
+    fn parses_update_intervals_and_loads_cached_remote_srs() {
+        assert_eq!(
+            parse_update_interval(Some(&serde_json::json!("24h"))),
+            Duration::from_secs(86400)
+        );
+        assert_eq!(
+            parse_update_interval(Some(&serde_json::json!("30m"))),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(
+            parse_update_interval(Some(&serde_json::json!("10s"))),
+            Duration::from_secs(60)
+        );
+
+        assert!(SrsHandle::remote(
+            "bad",
+            "http://example.com/a.srs",
+            Duration::from_secs(300),
+            None
+        )
+        .is_err());
+
+        let tmp = std::env::temp_dir().join("xray_rs_srs_remote_cache_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let raw = build_test_srs();
+        std::fs::write(tmp.join("test-remote.srs"), &raw).unwrap();
+
+        let handle = SrsHandle::remote(
+            "test-remote",
+            "https://example.com/test-remote.srs",
+            Duration::from_secs(3600),
+            Some(tmp.clone()),
+        )
+        .unwrap();
+        let q = Query {
+            inbound: "in",
+            inbound_protocol: Some("vless"),
+            inbound_port: 443,
+            user: "",
+            source: "127.0.0.1:1234".parse().unwrap(),
+            network: Network::Tcp,
+            domain: Some("www.example.org"),
+            ip: Some("10.0.0.5".parse().unwrap()),
+            port: 443,
+            protocol: None,
+            attributes: None,
+            local_ip: None,
+            vless_route: None,
+            process_info: None,
+        };
+        assert!(handle.matches(&q, q.ip));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

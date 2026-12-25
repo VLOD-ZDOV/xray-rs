@@ -262,7 +262,7 @@ fn decompress_gzip(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn write_atomic(dir: &Path, filename: &str, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(dir: &Path, filename: &str, data: &[u8]) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".{filename}.tmp"));
     let target = dir.join(filename);
@@ -271,7 +271,7 @@ fn write_atomic(dir: &Path, filename: &str, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-async fn download_https(initial_url: &str) -> Result<Vec<u8>, String> {
+pub(crate) async fn download_https(initial_url: &str) -> Result<Vec<u8>, String> {
     let mut current = initial_url.to_owned();
     for _ in 0..=MAX_REDIRECTS {
         let rest = current

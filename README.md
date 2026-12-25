@@ -36,6 +36,19 @@ after the config was accepted (a busy port, for example) exit with 255.
 Tested against the official Xray-core 26.12.22 as client, outbound peer,
 WireGuard peer and `xray api` client.
 
+## Extensions beyond Xray-core
+
+Features added on top of official Xray-core (all opt-in, documented with config
+examples in [EXTENSIONS.md](EXTENSIONS.md)):
+
+- **sing-box `.srs` rule-sets** (local and auto-updating HTTPS `routing.ruleSets` / `ruleSet`, versions 1-3)
+- **TUIC v5** (`"protocol": "tuic"`) and **AnyTLS** (`"protocol": "anytls"`) inbounds
+- **Extended TUN** (userspace `smoltcp` TCP stack, ICMPv4 echo, Full Cone UDP, `fd`/`autoRoute`/`strictRoute`)
+- **Per-user limits & quotas** (`maxIps`, `maxConnections`, `speedLimitKbps`, `trafficLimitBytes`)
+- **Pre-auth per-IP handshake rate limiter** (`policy.system.maxHandshakesPerSec`)
+- **Zero-downtime `SIGHUP` hot-reload** (routing rules, policies, rate limits, and inbound users without dropping active connections)
+- **Prometheus `/metrics`**, routing `webhook`, `test-route` CLI, and automatic Linux zero-copy `splice(2)`
+
 ### Known divergences
 
 - `dns.script` (the Lua DNS engine) is refused with a clear configuration error.
@@ -143,14 +156,14 @@ Combined P2P peak memory dropped from `46.7 MiB` to `24.3 MiB` (`-47.9%`) compar
 cargo build --release -p xray-server
 ```
 
-The binary is `target/release/xray-server`. It runs on glibc 2.34 or newer
-(Ubuntu 22.04, Debian 12 and later).
+The binary is `target/release/xray-server`.
 
 Releases carry a binary per CPU, named as 3x-ui names its core:
 `xray-linux-amd64`, `xray-linux-arm64`, `xray-linux-arm32` (ARMv7),
 `xray-linux-arm32-v6`, `xray-linux-386` and `xray-linux-s390x`. 3x-ui runs
-every 32-bit ARM core as `xray-linux-arm32`. The amd64 build needs glibc 2.34,
-the others glibc 2.31. ARMv5 is not built: it has no 64-bit atomics.
+every 32-bit ARM core as `xray-linux-arm32`. Linux glibc builds require glibc
+2.31 or newer (Ubuntu 20.04, Debian 11 and later). ARMv5 is not built: it has
+no 64-bit atomics.
 
 Static builds without glibc, for routers such as OpenWrt:
 `xray-linux-musl-amd64`, `xray-linux-musl-arm64`, `xray-linux-musl-arm32`.
