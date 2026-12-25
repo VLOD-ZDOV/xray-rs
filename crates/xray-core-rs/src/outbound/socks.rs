@@ -14,6 +14,7 @@ use xray_proxy::outbound::{
     decode_socks5_udp_reply, encode_socks5_udp_request, socks5_connect, socks5_udp_associate,
     socks5_udp_request_header_len, validate_connect_target, MAX_SOCKS_UDP_DATAGRAM_LENGTH,
 };
+use xray_wireguard::UdpSendOutcome;
 
 /// Large enough for any UDP datagram, so a relay reply is never truncated.
 const UDP_RECEIVE_BUFFER_LENGTH: usize = 65_536;
@@ -89,7 +90,7 @@ impl SocksOutbound {
         &self,
         target: &Target,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         validate_connect_target(target)?;
@@ -209,7 +210,11 @@ impl SocksOutbound {
         dialer: &TransportDialer,
         global_id: [u8; 8],
     ) -> Result<UdpSession, CoreError> {
-        let mut control = self.0.carrier.open(&[], &[], dialer).await?;
+        let mut control = self
+            .0
+            .carrier
+            .open(&[], &ResolvedDownload::default(), dialer)
+            .await?;
         control.release_record_alignment();
         let unspecified = IpAddr::from([0, 0, 0, 0]);
         let relay = socks5_udp_associate(
@@ -246,7 +251,7 @@ impl SocksOutbound {
     async fn open_control(
         &self,
         family: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<(BoxedTransportStream, IpAddr), CoreError> {
         let carrier = &self.0.carrier;
@@ -306,7 +311,11 @@ impl UdpSession {
         socks5_udp_request_header_len(target).map_or(0, |header| wire_limit.saturating_sub(header))
     }
 
-    pub(super) async fn send(&self, target: &Target, payload: &[u8]) -> Result<(), CoreError> {
+    pub(super) async fn send(
+        &self,
+        target: &Target,
+        payload: &[u8],
+    ) -> Result<UdpSendOutcome, CoreError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(control_closed());
         }
@@ -321,7 +330,7 @@ impl UdpSession {
                 io::Error::new(io::ErrorKind::WriteZero, "partial SOCKS UDP datagram").into(),
             );
         }
-        Ok(())
+        Ok(UdpSendOutcome::Accepted)
     }
 
     /// Returns the next well-formed datagram from the relay. Malformed,

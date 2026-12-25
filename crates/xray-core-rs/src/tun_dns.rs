@@ -23,7 +23,7 @@ const XUDP_CMD_DISCARD: u8 = 4;
 const XUDP_OPT_DATA: u8 = 1;
 const DNS_PROXY_FREEDOM_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(750);
 const DNS_PROXY_VLESS_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
-const DNS_PROXY_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DNS_PROXY_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DNS_TCP_WIRE_MESSAGE_SIZE: usize = u16::MAX as usize;
 const MAX_RAW_DNS_TCP_HIJACK_LOOKUPS: usize = 16;
 const MAX_RAW_DNS_TCP_PENDING_QUERIES: usize = 16;
@@ -42,6 +42,11 @@ pub(super) enum TunDnsMode {
 }
 
 impl TunDnsMode {
+    pub(super) fn handles_endpoint(&self, endpoint: IpEndpoint) -> bool {
+        endpoint.port == DNS_PORT
+            && (is_dns_anchor_endpoint(endpoint) || matches!(self, Self::FakeIp(_)))
+    }
+
     pub(super) fn from_config(
         config: &CoreConfig,
         fake_ip_mapper: Option<Arc<Mutex<FakeIpMapper>>>,
@@ -354,23 +359,36 @@ impl DnsTcpConnectionPoolLimits {
     }
 }
 
+/// Idle DNS-over-TCP and DoT connections kept for the next query.
+///
+/// A connection belongs to the network it was opened on. Once the host
+/// reports a network change, one opened before it is not reused: it is
+/// dropped at the next query to its upstream or the next prune, at the
+/// latest when its idle time ends, and a query that was using it does not
+/// put it back.
 pub(super) struct DnsTcpConnectionPool {
     entries: Mutex<HashMap<DnsProxyUpstream, Arc<DnsTcpConnectionPoolEntry>>>,
     per_upstream_limit: usize,
     idle_ttl: Duration,
     active_query_permits: Arc<Semaphore>,
     connection_permits: Arc<Semaphore>,
+    /// The core's network changes; `None` keeps every connection in
+    /// generation 0.
+    network: Option<xray_transport::NetworkChanges>,
 }
 
 struct DnsTcpConnectionPoolEntry {
     idle: Mutex<Vec<DnsTcpPooledConnection>>,
     idle_limit: usize,
     active_query_permits: Arc<Semaphore>,
+    network: Option<xray_transport::NetworkChanges>,
 }
 
 struct DnsTcpPooledConnection {
     stream: BoxedTransportStream,
     last_used: TokioInstant,
+    /// The network generation read before the connection was opened.
+    generation: u64,
     _global_connection_permit: OwnedSemaphorePermit,
 }
 
@@ -401,7 +419,23 @@ impl DnsTcpConnectionPool {
             idle_ttl,
             active_query_permits: Arc::new(Semaphore::new(limits.global)),
             connection_permits: Arc::new(Semaphore::new(limits.global)),
+            network: None,
         }
+    }
+
+    /// Stops reusing connections opened before a network change `changes`
+    /// reports. Set before the first query.
+    pub(super) fn following_network_changes(
+        mut self,
+        changes: &xray_transport::NetworkChanges,
+    ) -> Self {
+        self.network = Some(changes.clone());
+        self
+    }
+
+    /// The network generation a connection opened now belongs to.
+    fn generation(&self) -> u64 {
+        pooled_generation(&self.network)
     }
 
     async fn lease(&self, upstream: &DnsProxyUpstream) -> std::io::Result<DnsTcpConnectionLease> {
@@ -445,6 +479,7 @@ impl DnsTcpConnectionPool {
             idle: Mutex::new(Vec::with_capacity(self.per_upstream_limit)),
             idle_limit: self.per_upstream_limit,
             active_query_permits: Arc::new(Semaphore::new(self.per_upstream_limit)),
+            network: self.network.clone(),
         });
         entries.insert(upstream.clone(), Arc::clone(&entry));
         Ok(entry)
@@ -531,7 +566,8 @@ impl DnsTcpConnectionPoolEntry {
                 .idle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let expired = remove_expired_idle_connections(&mut idle, now, idle_ttl);
+            let generation = pooled_generation(&self.network);
+            let expired = remove_expired_idle_connections(&mut idle, now, idle_ttl, generation);
             (idle.pop(), expired)
         };
         drop(expired);
@@ -544,7 +580,8 @@ impl DnsTcpConnectionPoolEntry {
                 .idle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            remove_expired_idle_connections(&mut idle, now, idle_ttl)
+            let generation = pooled_generation(&self.network);
+            remove_expired_idle_connections(&mut idle, now, idle_ttl, generation)
         };
         let count = expired.len();
         drop(expired);
@@ -552,15 +589,26 @@ impl DnsTcpConnectionPoolEntry {
     }
 }
 
+fn pooled_generation(network: &Option<xray_transport::NetworkChanges>) -> u64 {
+    network
+        .as_ref()
+        .map_or(0, xray_transport::NetworkChanges::pooled_generation)
+}
+
+/// Takes out the connections idle for `idle_ttl` and those opened in another
+/// network generation than `generation`.
 fn remove_expired_idle_connections(
     idle: &mut Vec<DnsTcpPooledConnection>,
     now: TokioInstant,
     idle_ttl: Duration,
+    generation: u64,
 ) -> Vec<DnsTcpPooledConnection> {
     let mut expired = Vec::new();
     let mut index = 0;
     while index < idle.len() {
-        if now.saturating_duration_since(idle[index].last_used) >= idle_ttl {
+        if idle[index].generation != generation
+            || now.saturating_duration_since(idle[index].last_used) >= idle_ttl
+        {
             expired.push(idle.swap_remove(index));
         } else {
             index += 1;
@@ -590,7 +638,11 @@ impl DnsTcpConnectionLease {
             .idle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if idle.len() < self.entry.idle_limit {
+        // Read under the lock a lease takes too, so none finds a connection
+        // of the network that went away.
+        if connection.generation == pooled_generation(&self.entry.network)
+            && idle.len() < self.entry.idle_limit
+        {
             idle.push(connection);
         }
     }
@@ -963,6 +1015,7 @@ pub(super) async fn bridge_dns_outbound_udp_query(
     outbound: DnsOutbound,
     _decision: crate::DnsOutboundDecision,
     client_target: Target,
+    traffic: Arc<crate::connection::ConnectionTraffic>,
     packet: UdpTunPacket,
     context: TunRuntimeContext,
     mut shutdown: watch::Receiver<bool>,
@@ -986,6 +1039,7 @@ pub(super) async fn bridge_dns_outbound_udp_query(
     let Some(reply) = build_udp_packet(packet.target, packet.client, &response) else {
         return;
     };
+    traffic.record_downlink(response.len() as u64);
     let _ = context.tun.push_outbound(reply).await;
 }
 
@@ -1057,6 +1111,10 @@ pub(super) async fn bridge_udp_query(
     let _ = context.tun.push_outbound(reply).await;
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fake DNS can inherit a flow already opened and read for sniffing"
+)]
 pub(super) async fn bridge_fake_ip_tcp_flow(
     handle: SocketHandle,
     generation: u64,
@@ -1065,15 +1123,18 @@ pub(super) async fn bridge_fake_ip_tcp_flow(
     mut from_stack: mpsc::Receiver<StackToRemoteData>,
     mut shutdown: watch::Receiver<bool>,
     _flow_permit: OwnedSemaphorePermit,
+    client_already_opened: bool,
+    mut initial_upload: VecDeque<StackToRemoteData>,
 ) {
     let mut close_guard = TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone());
-    let opened = tokio::select! {
-        biased;
-        () = wait_for_tun_shutdown(&mut shutdown) => false,
-        result = context.stack_tx.send(StackEvent::RemoteOpened { handle, generation, upload_queue_packets: None }) => {
-            result.is_ok()
-        }
-    };
+    let opened = client_already_opened
+        || tokio::select! {
+            biased;
+            () = wait_for_tun_shutdown(&mut shutdown) => false,
+            result = context.stack_tx.send(StackEvent::RemoteOpened { handle, generation, upload_queue_packets: None }) => {
+                result.is_ok()
+            }
+        };
     if !opened {
         return;
     }
@@ -1094,7 +1155,12 @@ pub(super) async fn bridge_fake_ip_tcp_flow(
                 close_guard.abort().await;
                 return;
             }
-            data = from_stack.recv() => data,
+            data = async {
+                match initial_upload.pop_front() {
+                    Some(data) => Some(data),
+                    None => from_stack.recv().await,
+                }
+            } => data,
         };
         let Some(data) = data else {
             close_guard.close().await;
@@ -2180,6 +2246,8 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
     mut shutdown: watch::Receiver<bool>,
     pending_open: OwnedSemaphorePermit,
     dns_flow_permit: Option<OwnedSemaphorePermit>,
+    client_already_opened: bool,
+    mut initial_upload: VecDeque<StackToRemoteData>,
 ) {
     drop(pending_open);
     let (hijack_cancel_tx, hijack_cancel) = watch::channel(false);
@@ -2187,14 +2255,15 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
         TcpBridgeCloseGuard::new(handle, generation, context.stack_tx.clone()),
         hijack_cancel_tx,
     );
-    let opened = tokio::select! {
-        biased;
-        () = wait_for_tun_shutdown(&mut shutdown) => false,
-        result = timeout(
-            DNS_TCP_PROXY_ATTEMPT_TIMEOUT,
-            context.stack_tx.send(StackEvent::RemoteOpened { handle, generation, upload_queue_packets: None }),
-        ) => matches!(result, Ok(Ok(()))),
-    };
+    let opened = client_already_opened
+        || tokio::select! {
+            biased;
+            () = wait_for_tun_shutdown(&mut shutdown) => false,
+            result = timeout(
+                DNS_TCP_PROXY_ATTEMPT_TIMEOUT,
+                context.stack_tx.send(StackEvent::RemoteOpened { handle, generation, upload_queue_packets: None }),
+            ) => matches!(result, Ok(Ok(()))),
+        };
     if !opened {
         return;
     }
@@ -2203,8 +2272,26 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
     let idle_sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle_sleep);
     let mut client_decoder = DnsTcpFrameDecoder::default();
-    let mut initial_upload = VecDeque::new();
+    for data in &initial_upload {
+        if client_decoder
+            .buffered_len()
+            .saturating_add(data.data.len())
+            > MAX_RAW_DNS_TCP_PENDING_BYTES
+        {
+            bounded_raw_dns_tcp_close(&mut close_guard, true).await;
+            return;
+        }
+        client_decoder.push(&data.data);
+    }
     let first_frame = loop {
+        match client_decoder.next_frame() {
+            Ok(Some(frame)) => break frame,
+            Ok(None) => {}
+            Err(_) => {
+                bounded_raw_dns_tcp_close(&mut close_guard, true).await;
+                return;
+            }
+        }
         let event = tokio::select! {
             biased;
             () = wait_for_tun_shutdown(&mut shutdown) => RawDnsTcpLoopEvent::Shutdown,
@@ -2231,14 +2318,6 @@ pub(super) async fn bridge_raw_dns_tcp_flow(
         idle_sleep
             .as_mut()
             .reset(TokioInstant::now() + idle_timeout);
-        match client_decoder.next_frame() {
-            Ok(Some(frame)) => break frame,
-            Ok(None) => {}
-            Err(_) => {
-                bounded_raw_dns_tcp_close(&mut close_guard, true).await;
-                return;
-            }
-        }
     };
 
     if raw_dns_tcp_client_frame_kind(&first_frame[2..]) == RawDnsTcpClientFrameKind::Transparent {
@@ -3869,6 +3948,7 @@ async fn open_dns_tcp_pooled_connection(
     context: &TunRuntimeContext,
 ) -> Result<DnsTcpPooledConnection, crate::CoreError> {
     let global_connection_permit = context.dns_tcp_connection_pool.reserve_connection_slot()?;
+    let generation = context.dns_tcp_connection_pool.generation();
     let stream = match outbound {
         Some(outbound) => {
             open_tcp_bridge_stream(outbound, target, Some(upstream), context, None).await?
@@ -3904,6 +3984,7 @@ async fn open_dns_tcp_pooled_connection(
     Ok(DnsTcpPooledConnection {
         stream,
         last_used: TokioInstant::now(),
+        generation,
         _global_connection_permit: global_connection_permit,
     })
 }
@@ -4067,7 +4148,11 @@ async fn exchange_udp_candidate(
             .await?;
             context.tun.record_udp_remote_open(false);
             *failure_phase = DnsUdpFailurePhase::Write;
-            session.send(target, query).await?;
+            if session.send(target, query).await? == xray_wireguard::UdpSendOutcome::DroppedFull {
+                // A one-shot DNS attempt cannot receive a reply to a dropped
+                // query. Leave it in the write phase for the caller's counter.
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+            }
             context.tun.record_udp_remote_written(query.len());
             *failure_phase = DnsUdpFailurePhase::Read;
             let reply = loop {
@@ -4832,6 +4917,7 @@ mod tests {
         DnsTcpPooledConnection {
             stream: Box::new(PendingTestTransportStream),
             last_used: TokioInstant::now(),
+            generation: pool.generation(),
             _global_connection_permit: pool.reserve_connection_slot().unwrap(),
         }
     }
@@ -6019,6 +6105,56 @@ mod tests {
         assert!(timed_out.is_err());
         assert_eq!(pool.connection_permits.available_permits(), 8);
         assert!(!pool.lease(&upstream).await.unwrap().reused());
+    }
+
+    /// A network change: an idle connection opened before it is neither
+    /// reused nor kept, one a query was using is not put back, and their
+    /// socket permits return.
+    #[tokio::test]
+    async fn dns_tcp_pool_drops_connections_of_the_network_that_went_away() {
+        let changes = xray_transport::NetworkChanges::default();
+        let pool = DnsTcpConnectionPool::with_limits_and_idle_ttl(
+            DnsTcpConnectionPoolLimits {
+                per_upstream: 2,
+                global: 4,
+            },
+            Duration::from_secs(60),
+        )
+        .following_network_changes(&changes);
+        let upstream = tcp_local_pool_upstream(1);
+        // Two queries at once leave two idle connections behind.
+        let (first, second) = (
+            pool.lease(&upstream).await.unwrap(),
+            pool.lease(&upstream).await.unwrap(),
+        );
+        first.recycle(pending_pool_connection(&pool));
+        second.recycle(pending_pool_connection(&pool));
+        assert_eq!(pool.connection_permits.available_permits(), 2);
+        let mut in_use = pool.lease(&upstream).await.unwrap();
+        let connection = in_use.take_connection().unwrap();
+
+        changes.retire_pooled();
+        in_use.recycle(connection);
+        assert_eq!(pool.connection_permits.available_permits(), 3);
+        let lease = pool.lease(&upstream).await.unwrap();
+        assert!(
+            !lease.reused(),
+            "a connection of the old network was reused"
+        );
+        assert_eq!(pool.connection_permits.available_permits(), 4);
+
+        // One opened on the new network is kept and reused as before.
+        lease.recycle(pending_pool_connection(&pool));
+        let mut lease = pool.lease(&upstream).await.unwrap();
+        assert!(lease.reused());
+        let connection = lease.take_connection().unwrap();
+        lease.recycle(connection);
+
+        // The prune that runs on the TUN loop lets go of stale ones too.
+        changes.retire_pooled();
+        assert_eq!(pool.prune_expired(TokioInstant::now()), 1);
+        assert_eq!(pool.connection_permits.available_permits(), 4);
+        assert_eq!(pool.next_expiry(), None);
     }
 
     #[tokio::test]

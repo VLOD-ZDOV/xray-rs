@@ -18,8 +18,8 @@ use xray_runtime::Shutdown;
 use xray_transport::{
     CachingDnsResolver, CompiledNameServerPolicies, ConfiguredDnsResolver,
     DnsQueryStrategy as TransportDnsQueryStrategy, DnsQueryTransport, DnsResolver, NameServer,
-    NameServerPolicy, NameServerTransport, RouteProbe, SocketProtector, SystemDnsResolver,
-    SystemRouteDnsResolver, TransportDialer, TransportError,
+    NameServerPolicy, NameServerTransport, NetworkChanges, RouteProbe, SocketProtector,
+    SystemDnsResolver, SystemRouteDnsResolver, TransportDialer, TransportError,
 };
 use xray_tun::{TunConfig, TunEndpoint};
 
@@ -79,6 +79,18 @@ pub use startup_probe::{
 };
 pub use tun_admission::{TunAdmissionPolicy, TunFlow, TunFlowAdmission};
 pub use tun_fd::{TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime};
+
+/// What [`Core::network_changed`] asked to move to the new network. Requests
+/// accepted, coalesced with those still pending, and not sockets bound,
+/// handshakes completed or connections that will survive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkChangeReport {
+    /// What [`Core::rebind_wireguard`] returns.
+    pub wireguard: u64,
+    /// What [`Core::rebind_hysteria`] and [`Core::rebind_quic`] return,
+    /// added up.
+    pub quic: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreState {
@@ -576,10 +588,11 @@ struct CoreDnsDependencies {
 
 impl Core {
     pub fn new(config: CoreConfig) -> Result<Self, CoreError> {
+        let transport_dialer = Arc::new(TransportDialer::system()?);
         Self::with_managed_dns_dependencies(
             config,
-            system_dns_resolver(),
-            Arc::new(TransportDialer::system()?),
+            system_dns_resolver(transport_dialer.network_changes()),
+            transport_dialer,
             TunRuntimeOptions::default(),
         )
     }
@@ -612,10 +625,11 @@ impl Core {
         config: CoreConfig,
         tun_runtime_options: TunRuntimeOptions,
     ) -> Result<Self, CoreError> {
+        let transport_dialer = Arc::new(TransportDialer::system()?);
         Self::with_managed_dns_dependencies(
             config,
-            system_dns_resolver(),
-            Arc::new(TransportDialer::system()?),
+            system_dns_resolver(transport_dialer.network_changes()),
+            transport_dialer,
             tun_runtime_options,
         )
     }
@@ -662,7 +676,7 @@ impl Core {
     ) -> Result<Self, CoreError> {
         Self::with_managed_dns_dependencies(
             config,
-            system_dns_resolver(),
+            system_dns_resolver(transport_dialer.network_changes()),
             transport_dialer,
             tun_runtime_options,
         )
@@ -1126,6 +1140,48 @@ impl Core {
         self.outbound_factory().rebind_wireguard()
     }
 
+    /// The host's one report that the OS network changed, Wi-Fi to cellular
+    /// or back: nothing the core keeps of the old network serves a new flow.
+    ///
+    /// What is kept between flows over stream connections is retired: the
+    /// pooled connections of Mux.Cool and XUDP, of gRPC, of XHTTP over
+    /// HTTP/1.1 and HTTP/2, an HTTP outbound's HTTP/2 connection, MASQUE
+    /// tunnels over HTTP/2, an XDRIVE storage's HTTP/1.1 and HTTP/2
+    /// connections, and DNS over TCP and TLS. One that carries no flow
+    /// closes, as do the VLESS `testpre` connections opened ahead; an idle
+    /// DNS or XDRIVE connection closes when the next query or request finds
+    /// it, or at its idle time. One that carries flows keeps them until they
+    /// end or fail on the dead network, then closes; no flow is closed here.
+    /// A connection being dialed across the call is not kept either: it
+    /// serves the flow that asked for it and no other, and a gRPC dial is
+    /// abandoned for one on the new network.
+    ///
+    /// The DNS answers cached for destinations and servers are dropped,
+    /// failures and the stale answers of `serveStale` included, and the kept
+    /// DNS-over-HTTPS and DNS-over-QUIC connections with them. FakeDNS
+    /// mappings stay, as do the answers a WireGuard or MASQUE tunnel
+    /// resolved through itself, and the outbound chosen for a flow or for
+    /// the DNS queries of one TUN client socket.
+    ///
+    /// What can move is moved, as by [`Core::rebind_wireguard`] and by
+    /// [`Core::rebind_hysteria`] with [`Core::rebind_quic`], whose counts
+    /// are returned: a host that calls this needs neither.
+    ///
+    /// Nonblocking, without a runtime of its own, and cheap to repeat: a
+    /// second call finds nothing kept and coalesces its rebinds. On a core
+    /// that is not running it finds nothing to do, and once the core has
+    /// stopped it does nothing.
+    pub fn network_changed(&self) -> NetworkChangeReport {
+        // The caches and pools first, so that nothing a rebind sets off
+        // finds an answer or a connection of the old network.
+        self.transport_dialer.network_changes().retire_pooled();
+        self.outbound_factory().network_changed();
+        NetworkChangeReport {
+            wireguard: self.rebind_wireguard(),
+            quic: self.rebind_hysteria() + self.rebind_quic(),
+        }
+    }
+
     /// Cancels current and future preflight probes, and on-demand probes on a running core.
     ///
     /// This shared, nonblocking teardown step lets hosts drain shared probe
@@ -1327,13 +1383,22 @@ impl Core {
                     &[tun::TUN_DNS_ANCHOR, tun::TUN_CLIENT_IPV4],
                 )
             })
-            .map(|mapper| match &self.dns_rules.route_probe {
-                Some(probe) if config.dns.check_system_routes => {
-                    mapper.with_route_probe(Arc::clone(probe))
+            .map(|mut mapper| {
+                if let Some(probe) = &self.dns_rules.route_probe {
+                    if config.dns.check_system_routes {
+                        mapper = mapper.with_route_probe(Arc::clone(probe));
+                    }
+                    if let Some(clients) = &self.dns_rules.fake_overrides {
+                        mapper = mapper.with_conditional_ipv4(
+                            Arc::clone(clients),
+                            config.dns.disable_fallback,
+                            config.dns.disable_fallback_if_match,
+                            Arc::clone(probe),
+                        );
+                    }
                 }
-                Some(_) | None => mapper,
-            })
-            .map(|mapper| Arc::new(Mutex::new(mapper)));
+                Arc::new(Mutex::new(mapper))
+            });
         let query_transport = self.managed_dns_resolver.then(|| {
             Arc::new(dns::RoutedDnsQueryTransport::with_direct_executor(
                 Arc::clone(outbound_router),
@@ -1363,6 +1428,7 @@ impl Core {
                 config.as_ref(),
                 resolver,
                 self.dns_rules.route_probe.as_ref(),
+                self.transport_dialer.network_changes(),
             )
         } else {
             assert!(
@@ -1821,27 +1887,38 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn system_dns_resolver() -> Arc<dyn DnsResolver> {
-    Arc::new(CachingDnsResolver::new(Arc::new(SystemDnsResolver)))
+/// The system resolver behind a cache that `network_changes` empties: an
+/// answer of one network, a NAT64 address or a split-horizon name, is wrong
+/// on the next.
+fn system_dns_resolver(network_changes: &NetworkChanges) -> Arc<dyn DnsResolver> {
+    Arc::new(
+        CachingDnsResolver::new(Arc::new(SystemDnsResolver))
+            .following_network_changes(network_changes),
+    )
 }
 
 /// The destination cache over `resolver`, behind the global
 /// `queryStrategy: "UseSystem"` narrowing when it is set, so cached entries
-/// follow the system's routes.
+/// follow the system's routes. `network_changes` empties it, stale answers
+/// kept for `serveStale` included.
 fn destination_dns_cache_for_config(
     config: &CoreConfig,
     resolver: Arc<dyn DnsResolver>,
     route_probe: Option<&Arc<dyn RouteProbe>>,
+    network_changes: &NetworkChanges,
 ) -> Arc<dyn DnsResolver> {
     let cached: Arc<dyn DnsResolver> = if config.dns.disable_cache {
         resolver
     } else if config.dns.serve_stale {
-        Arc::new(CachingDnsResolver::with_stale_ttl(
-            resolver,
-            Duration::from_secs(u64::from(config.dns.serve_expired_ttl)),
-        ))
+        Arc::new(
+            CachingDnsResolver::with_stale_ttl(
+                resolver,
+                Duration::from_secs(u64::from(config.dns.serve_expired_ttl)),
+            )
+            .following_network_changes(network_changes),
+        )
     } else {
-        Arc::new(CachingDnsResolver::new(resolver))
+        Arc::new(CachingDnsResolver::new(resolver).following_network_changes(network_changes))
     };
     match route_probe {
         Some(probe) if config.dns.check_system_routes => {
@@ -1976,6 +2053,9 @@ struct DnsRules {
     name_servers: Option<Arc<CompiledNameServerPolicies>>,
     /// The `fakedns` entries of a split, in place among `name_servers`.
     fake_split: Option<Arc<xray_transport::FakeDnsSplit>>,
+    /// Domain matches applied only to the plain first client's pool, never
+    /// to the destination resolver.
+    fake_overrides: Option<Arc<xray_transport::FakeDnsSplit>>,
     static_hosts: Arc<DomainHostIndex<DnsHostTarget>>,
     /// The dialer's route probe, shared so its cached result is, for
     /// `queryStrategy: "UseSystem"`.
@@ -1983,29 +2063,53 @@ struct DnsRules {
 }
 
 impl DnsRules {
+    fn fake_clients(
+        servers: Vec<xray_config::DnsFakeServerConfig>,
+        real_count: usize,
+    ) -> Arc<xray_transport::FakeDnsSplit> {
+        let fakes = servers
+            .into_iter()
+            .map(|server| {
+                let policy = xray_transport::FakeDnsPolicy {
+                    domains: server.domains,
+                    expected_ips: server.expected_ips,
+                    unexpected_ips: server.unexpected_ips,
+                    skip_fallback: server.skip_fallback,
+                    final_query: server.final_query,
+                    query_strategy: transport_dns_query_strategy(server.query_strategy),
+                    check_system_routes: server.check_system_routes,
+                };
+                (server.position, policy)
+            })
+            .collect();
+        Arc::new(xray_transport::FakeDnsSplit::new(fakes, real_count))
+    }
+
+    fn fake_overrides(config: &mut CoreConfig) -> Option<Arc<xray_transport::FakeDnsSplit>> {
+        let servers = std::mem::take(&mut config.dns.fake_dns_overrides);
+        if servers.is_empty()
+            || !(config.dns.disable_fallback
+                || config.dns.disable_fallback_if_match
+                || servers
+                    .iter()
+                    .any(|entry| entry.final_query && !entry.domains.is_empty()))
+        {
+            return None;
+        }
+        // Real servers have no domain matches here and follow the plain
+        // first client in fallback, so none can supply an application answer.
+        Some(Self::fake_clients(servers, 0))
+    }
+
     fn from_config(config: &mut CoreConfig) -> Self {
         let name_servers = take_name_server_policy_set(config);
         let fake_split = config.dns.fake_dns_split.as_mut().map(|split| {
-            let fakes = std::mem::take(&mut split.servers)
-                .into_iter()
-                .map(|server| {
-                    let policy = xray_transport::FakeDnsPolicy {
-                        domains: server.domains,
-                        expected_ips: server.expected_ips,
-                        unexpected_ips: server.unexpected_ips,
-                        skip_fallback: server.skip_fallback,
-                        final_query: server.final_query,
-                        query_strategy: transport_dns_query_strategy(server.query_strategy),
-                        check_system_routes: server.check_system_routes,
-                    };
-                    (server.position, policy)
-                })
-                .collect();
-            Arc::new(xray_transport::FakeDnsSplit::new(fakes, name_servers.len()))
+            Self::fake_clients(std::mem::take(&mut split.servers), name_servers.len())
         });
         Self {
             name_servers: Some(name_servers),
             fake_split,
+            fake_overrides: Self::fake_overrides(config),
             static_hosts: Arc::new(std::mem::take(&mut config.dns.hosts)),
             route_probe: None,
         }
@@ -2015,6 +2119,7 @@ impl DnsRules {
         Self {
             name_servers: Some(Arc::default()),
             fake_split: None,
+            fake_overrides: Self::fake_overrides(config),
             static_hosts: Arc::new(std::mem::take(&mut config.dns.hosts)),
             route_probe: None,
         }
@@ -2024,6 +2129,7 @@ impl DnsRules {
         Self {
             name_servers: None,
             fake_split: None,
+            fake_overrides: None,
             static_hosts,
             route_probe: None,
         }
@@ -2252,8 +2358,8 @@ mod tests {
         configured_dns_resolver_for_config, configured_dns_resolver_from_config_with_transport,
         destination_dns_cache_for_config, host_only_dns_resolver_for_config, static_host_index,
         static_only_dns_resolver_for_config, take_name_server_policy_set, Core, DnsBootstrapMode,
-        DnsRules, DnsRuntimeLimits, FakeIpStore, TransportDnsQueryStrategy, TunRuntimeOptions,
-        TunRuntimeProfile,
+        DnsRules, DnsRuntimeLimits, FakeIpStore, NetworkChanges, TransportDnsQueryStrategy,
+        TunRuntimeOptions, TunRuntimeProfile,
     };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2459,6 +2565,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn plain_fakedns_preserves_platform_destination_lookups() {
+        for servers in [
+            r#"["fakedns"]"#,
+            r#"["fakedns",{"address":"fakedns","domains":["domain:filter.test"],"finalQuery":true,"unexpectedIPs":["198.18.0.0/15"]}]"#,
+        ] {
+            let config = parse_xray_json(&format!(
+                r#"{{"outbounds":[{{"protocol":"freedom"}}],"dns":{{"servers":{servers}}}}}"#
+            ))
+            .unwrap()
+            .config;
+            let platform = Arc::new(CountingResolver::new(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+            let core = Core::with_platform_dns_resolver(config, platform.clone()).unwrap();
+            let runtime = core.runtime_dns_resolvers(&core.config, &core.outbound_router, true);
+            assert!(core.dns_rules.fake_split.is_none());
+            assert!(runtime.outbound.fake_ip_mapper().is_some());
+            let address = runtime
+                .destination
+                .resolve("service.filter.test", 443)
+                .await
+                .unwrap();
+            assert_eq!(address, SocketAddr::new(platform.address, 443), "{servers}");
+            assert_eq!(platform.calls.load(Ordering::Relaxed), 1, "{servers}");
+        }
+    }
+
     struct NegativeCountingResolver(AtomicUsize);
 
     #[async_trait]
@@ -2484,6 +2616,7 @@ mod tests {
             &config,
             cached_inner.clone() as Arc<dyn DnsResolver>,
             None,
+            &NetworkChanges::default(),
         );
         assert!(cached.resolve("missing.example", 443).await.is_err());
         assert!(cached.resolve("missing.example", 443).await.is_err());
@@ -2495,10 +2628,68 @@ mod tests {
             &config,
             uncached_inner.clone() as Arc<dyn DnsResolver>,
             None,
+            &NetworkChanges::default(),
         );
         assert!(uncached.resolve("missing.example", 443).await.is_err());
         assert!(uncached.resolve("missing.example", 443).await.is_err());
         assert_eq!(uncached_inner.0.load(Ordering::Relaxed), 2);
+    }
+
+    /// The core's destination cache holds the answers of one network: a
+    /// reported change empties it, with and without `serveStale`, the name
+    /// errors included, and the signal is the one of the dialer the core was
+    /// given.
+    #[tokio::test]
+    async fn destination_dns_cache_is_emptied_by_a_network_change() {
+        for serve_stale in [false, true] {
+            let mut config = parse_xray_json(
+                r#"{
+                    "inbounds": [],
+                    "outbounds": [{ "tag": "direct", "protocol": "freedom" }]
+                }"#,
+            )
+            .unwrap()
+            .config;
+            config.dns.serve_stale = serve_stale;
+            config.dns.serve_expired_ttl = 60;
+            let dialer = Arc::new(TransportDialer::system().unwrap());
+            let core = Core::with_runtime_dependencies(
+                config.clone(),
+                Arc::new(CountingResolver::new(IpAddr::from([192, 0, 2, 1]))),
+                Arc::clone(&dialer),
+            )
+            .unwrap();
+            let changes = dialer.network_changes();
+
+            let positive = Arc::new(CountingResolver::new(IpAddr::from([192, 0, 2, 2])));
+            let negative = Arc::new(NegativeCountingResolver(AtomicUsize::new(0)));
+            let found =
+                destination_dns_cache_for_config(&config, positive.clone() as _, None, changes);
+            let missing =
+                destination_dns_cache_for_config(&config, negative.clone() as _, None, changes);
+            for expected in 1..=3 {
+                for _ in 0..2 {
+                    found.resolve("moved.example", 443).await.unwrap();
+                    assert!(missing.resolve("offline.example", 443).await.is_err());
+                }
+                assert_eq!(
+                    positive.calls.load(Ordering::Relaxed),
+                    expected,
+                    "{serve_stale}"
+                );
+                assert_eq!(
+                    negative.0.load(Ordering::Relaxed),
+                    expected,
+                    "{serve_stale}"
+                );
+                assert_eq!(changes.pooled_generation(), expected as u64 - 1);
+                // Not started: nothing to move, and the caches still empty.
+                assert_eq!(
+                    core.network_changed(),
+                    super::NetworkChangeReport::default()
+                );
+            }
+        }
     }
 
     #[test]
@@ -2649,6 +2840,7 @@ mod tests {
             DnsRules {
                 name_servers: Some(Arc::default()),
                 fake_split: None,
+                fake_overrides: None,
                 static_hosts: static_host_index(&parsed.config),
                 route_probe: None,
             },
@@ -2793,6 +2985,7 @@ mod tests {
             DnsRules {
                 name_servers: Some(Arc::default()),
                 fake_split: None,
+                fake_overrides: None,
                 static_hosts: static_host_index(&parsed.config),
                 route_probe: None,
             },
@@ -2856,6 +3049,7 @@ mod tests {
             DnsRules {
                 name_servers: Some(Arc::default()),
                 fake_split: None,
+                fake_overrides: None,
                 static_hosts: static_host_index(&parsed.config),
                 route_probe: None,
             },
@@ -2944,6 +3138,7 @@ mod tests {
             DnsRules {
                 name_servers: Some(name_servers),
                 fake_split: None,
+                fake_overrides: None,
                 static_hosts: static_host_index(&config),
                 route_probe: None,
             },
@@ -2994,6 +3189,7 @@ mod tests {
             DnsRules {
                 name_servers: Some(name_servers),
                 fake_split: None,
+                fake_overrides: None,
                 static_hosts: static_host_index(&config),
                 route_probe: None,
             },

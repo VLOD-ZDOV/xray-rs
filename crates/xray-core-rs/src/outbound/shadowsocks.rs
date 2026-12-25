@@ -1,6 +1,7 @@
 use super::server_udp::DatagramPath;
 use super::*;
 use xray_proxy::shadowsocks::{self as wire, Method};
+use xray_wireguard::UdpSendOutcome;
 
 #[derive(Debug, Clone)]
 pub struct Shadowsocks2022Outbound(Arc<Payload>);
@@ -42,6 +43,13 @@ impl Shadowsocks2022Outbound {
     pub(super) fn close(&self) {
         if let Some(m) = &self.0.mux {
             m.close();
+        }
+    }
+    /// The network changed: Mux.Cool and XUDP connections take no more
+    /// flows.
+    pub(super) fn network_changed(&self) {
+        if let Some(m) = &self.0.mux {
+            m.retire();
         }
     }
     pub(super) async fn join(&self) {
@@ -115,7 +123,7 @@ impl Shadowsocks2022Outbound {
         &self,
         target: &Target,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         if target.network == RoutingNetwork::Tcp {
@@ -131,7 +139,7 @@ impl Shadowsocks2022Outbound {
     async fn open_parent(
         &self,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         self.open_direct(&super::mux::target(), candidates, download, dialer)
@@ -141,7 +149,7 @@ impl Shadowsocks2022Outbound {
         &self,
         target: &Target,
         candidates: &[SocketAddr],
-        download: &[SocketAddr],
+        download: &ResolvedDownload,
         dialer: &TransportDialer,
     ) -> Result<BoxedTransportStream, CoreError> {
         Method::validate_target(target)?;
@@ -250,7 +258,11 @@ impl NativeUdpSession {
                 limit.saturating_sub(overhead)
             })
     }
-    pub(super) async fn send(&self, target: &Target, payload: &[u8]) -> Result<(), CoreError> {
+    pub(super) async fn send(
+        &self,
+        target: &Target,
+        payload: &[u8],
+    ) -> Result<UdpSendOutcome, CoreError> {
         let bytes = self
             .codec
             .lock()
@@ -273,7 +285,7 @@ impl NativeUdpSession {
                 io::Error::new(io::ErrorKind::WriteZero, "partial Shadowsocks datagram").into(),
             );
         }
-        Ok(())
+        Ok(UdpSendOutcome::Accepted)
     }
     pub(super) async fn recv(&self) -> Result<datagram::Datagram, CoreError> {
         let socket = match &self.path {
@@ -328,10 +340,17 @@ impl UdpSession {
             Self::Mux(_) => xray_proxy::mux::MAX_PAYLOAD,
         }
     }
-    pub(super) async fn send(&self, target: &Target, payload: &[u8]) -> Result<(), CoreError> {
+    pub(super) async fn send(
+        &self,
+        target: &Target,
+        payload: &[u8],
+    ) -> Result<UdpSendOutcome, CoreError> {
         match self {
             Self::Native(s) => s.send(target, payload).await,
-            Self::Mux(s) => s.send(target, payload).await,
+            Self::Mux(s) => s
+                .send(target, payload)
+                .await
+                .map(|()| UdpSendOutcome::Accepted),
         }
     }
     pub(super) async fn recv(&self) -> Result<datagram::Datagram, CoreError> {

@@ -14,7 +14,7 @@ mod stack;
 mod test_wire;
 
 pub use awg::{parse_cps_template, AmneziaConfig, CpsToken, HeaderRange};
-pub use client::{Client, Error, Options, TcpSlot, TcpStream, UdpSession};
+pub use client::{Client, Error, Options, TcpSlot, TcpStream, UdpSendOutcome, UdpSession};
 pub use config::{Config, FlowLimits, PeerConfig};
 pub use gotatun::packet::{Ip, Packet};
 pub use netstack::{Netstack, NetstackPackets};
