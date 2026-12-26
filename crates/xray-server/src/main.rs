@@ -5,6 +5,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod anytls;
+mod anytls_outbound;
 mod api;
 mod api_cli;
 mod cli;
@@ -57,6 +58,7 @@ mod tproxy_udp;
 mod trojan;
 mod trojan_outbound;
 mod tuic;
+mod tuic_outbound;
 mod tun_inbound;
 mod turn_mask;
 mod vless;
@@ -307,7 +309,7 @@ pub(crate) fn program_name() -> String {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         })
-        .unwrap_or_else(|| "xray-server".to_owned())
+        .unwrap_or_else(|| "xray".to_owned())
 }
 
 fn collect_config_paths(

@@ -16,6 +16,7 @@ members = [
     "crates/xray-bench",
     "fuzz",
 ]
+default-members = ["crates/xray-server"]
 resolver = "2"
 # `.claude` holds agent worktrees, each a checkout with its own workspace.
 # Without it here, cargo resolves their excluded vendor crates to this

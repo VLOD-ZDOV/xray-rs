@@ -1216,6 +1216,8 @@ pub enum Action {
     Dns(Arc<DnsOutbound>),
     Hysteria(Arc<crate::hysteria_outbound::HysteriaOutbound>),
     Masque(Arc<crate::masque_outbound::MasqueOutbound>),
+    Tuic(Arc<crate::tuic_outbound::TuicOutbound>),
+    AnyTls(Arc<crate::anytls_outbound::AnyTlsOutbound>),
     Loopback(String),
     /// The `metrics` section's tag: connections reach its HTTP server.
     Metrics,
@@ -1237,6 +1239,8 @@ impl PartialEq for Action {
             (Self::Dns(a), Self::Dns(b)) => Arc::ptr_eq(a, b),
             (Self::Hysteria(a), Self::Hysteria(b)) => Arc::ptr_eq(a, b),
             (Self::Masque(a), Self::Masque(b)) => Arc::ptr_eq(a, b),
+            (Self::Tuic(a), Self::Tuic(b)) => Arc::ptr_eq(a, b),
+            (Self::AnyTls(a), Self::AnyTls(b)) => Arc::ptr_eq(a, b),
             (Self::Reverse(a), Self::Reverse(b)) => Arc::ptr_eq(a, b),
             (Self::Loopback(a), Self::Loopback(b)) => a == b,
             (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
@@ -1255,6 +1259,7 @@ impl Action {
             Action::Trojan(trojan) => trojan.connector.set_chained_connector(connector),
             Action::Shadowsocks(ss) => ss.connector.set_chained_connector(connector),
             Action::Http(http) => http.connector.set_chained_connector(connector),
+            Action::AnyTls(anytls) => anytls.connector.set_chained_connector(connector),
             _ => {}
         }
     }
@@ -2035,6 +2040,12 @@ impl Router {
                         &tag, outbound,
                     )?))
                 }
+                "tuic" => Action::Tuic(Arc::new(crate::tuic_outbound::TuicOutbound::parse(
+                    &tag, outbound,
+                )?)),
+                "anytls" => Action::AnyTls(Arc::new(
+                    crate::anytls_outbound::AnyTlsOutbound::parse(&tag, outbound)?,
+                )),
                 "loopback" => {
                     let settings = outbound.get("settings").unwrap_or(&Value::Null);
                     let inbound_tag = str_field(settings, "inboundTag").to_owned();
@@ -2526,6 +2537,8 @@ impl Router {
                     Action::Dns(_) => "xray.proxy.dns.Config",
                     Action::Hysteria(_) => "xray.proxy.hysteria.ClientConfig",
                     Action::Masque(_) => "xray.proxy.masque.ClientConfig",
+                    Action::Tuic(_) => "xray.proxy.tuic.ClientConfig",
+                    Action::AnyTls(_) => "xray.proxy.anytls.ClientConfig",
                     Action::Wireguard(_) => "xray.proxy.wireguard.DeviceConfig",
                     Action::Loopback(_) => "xray.proxy.loopback.Config",
                     Action::Reverse(_) => "xray.app.proxyman.command.ReverseConfig",

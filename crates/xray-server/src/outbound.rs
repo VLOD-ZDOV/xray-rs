@@ -28,6 +28,7 @@ use crate::routing::{
 use crate::shadowsocks_outbound::{ShadowsocksConeUdp, ShadowsocksUdpLink};
 use crate::socks::SocksUdp;
 use crate::trojan_outbound::{TrojanConeUdp, TrojanUdpLink};
+use crate::tuic_outbound::{TuicConeUdp, TuicUdpLink};
 use crate::vless::{resolve, resolve_all, Host, CONNECT_TIMEOUT};
 use crate::vless_outbound::{VlessConeUdp, VlessUdpLink};
 use crate::vmess_outbound::{VmessConeUdp, VmessUdpLink};
@@ -74,6 +75,8 @@ pub async fn connect(
         Action::Http(http) => Ok(http.connect(host, port).await?),
         Action::Dns(dns) => Ok(dns.connect(host, port).await?),
         Action::Hysteria(hysteria) => Ok(hysteria.connect(host, port).await?),
+        Action::Tuic(tuic) => Ok(tuic.connect(host, port).await?),
+        Action::AnyTls(anytls) => Ok(anytls.connect(host, port).await?),
         Action::Reverse(portal) => portal.connect(host, port).await,
         Action::Loopback(inbound_tag) => {
             let query = Query {
@@ -553,6 +556,7 @@ pub enum UdpLink {
     Vmess(VmessUdpLink),
     Trojan(TrojanUdpLink),
     Shadowsocks(ShadowsocksUdpLink),
+    Tuic(TuicUdpLink),
     Dns(Arc<DnsUdpSession>),
 }
 
@@ -625,6 +629,7 @@ impl UdpLink {
             Action::Vmess(vmess) => Ok(Self::Vmess(vmess.open_udp(host, port).await?)),
             Action::Trojan(trojan) => Ok(Self::Trojan(trojan.open_udp(host, port).await?)),
             Action::Shadowsocks(ss) => Ok(Self::Shadowsocks(ss.open_udp(host, port).await?)),
+            Action::Tuic(tuic) => Ok(Self::Tuic(tuic.open_udp(host, port).await?)),
             Action::Dns(dns) => Ok(Self::Dns(Arc::new(DnsUdpSession::new(
                 dns.clone(),
                 Some((host.clone(), port)),
@@ -673,6 +678,7 @@ impl UdpLink {
             Self::Vmess(vmess) => vmess.send(data).await,
             Self::Trojan(trojan) => trojan.send(data).await,
             Self::Shadowsocks(ss) => ss.send(data).await,
+            Self::Tuic(tuic) => tuic.send(data).await,
             Self::Dns(session) => session.send(data).await,
         }
     }
@@ -698,6 +704,7 @@ impl UdpLink {
             Self::Vmess(vmess) => vmess.recv(buf).await,
             Self::Trojan(trojan) => trojan.recv(buf).await,
             Self::Shadowsocks(ss) => ss.recv(buf).await,
+            Self::Tuic(tuic) => tuic.recv(buf).await,
             Self::Dns(session) => session.recv(buf).await,
         }
     }
@@ -760,6 +767,7 @@ pub enum ConeUdp {
     Vmess(VmessConeUdp),
     Trojan(TrojanConeUdp),
     Shadowsocks(ShadowsocksConeUdp),
+    Tuic(TuicConeUdp),
     Dns(Arc<DnsUdpSession>),
 }
 
@@ -811,6 +819,7 @@ impl ConeUdp {
             Action::Vmess(vmess) => Ok(Self::Vmess(vmess.open_cone_udp())),
             Action::Trojan(trojan) => Ok(Self::Trojan(trojan.open_cone_udp())),
             Action::Shadowsocks(ss) => Ok(Self::Shadowsocks(ss.open_cone_udp().await?)),
+            Action::Tuic(tuic) => Ok(Self::Tuic(tuic.open_cone_udp().await?)),
             Action::Dns(dns) => Ok(Self::Dns(Arc::new(DnsUdpSession::new(dns.clone(), None)))),
             Action::Loopback(inbound_tag) => {
                 let query = Query {
@@ -864,6 +873,7 @@ impl ConeUdp {
             Self::Vmess(vmess) => vmess.udp_target(host, port).await,
             Self::Trojan(trojan) => trojan.udp_target(host, port).await,
             Self::Shadowsocks(ss) => ss.udp_target(host, port).await,
+            Self::Tuic(_) => resolve(host, port).await,
             Self::Dns(_) => resolve(host, port).await,
         }
     }
@@ -949,6 +959,7 @@ impl ConeUdp {
             Self::Vmess(vmess) => vmess.send_to(data, addr).await,
             Self::Trojan(trojan) => trojan.send_to(data, addr).await,
             Self::Shadowsocks(ss) => ss.send_to(data, addr).await,
+            Self::Tuic(tuic) => tuic.send_to(data, addr).await,
             Self::Dns(session) => session.send_to(data, addr).await,
         }
     }
@@ -1027,6 +1038,7 @@ impl ConeUdp {
             Self::Vmess(vmess) => vmess.recv_from(buf).await,
             Self::Trojan(trojan) => trojan.recv_from(buf).await,
             Self::Shadowsocks(ss) => ss.recv_from(buf).await,
+            Self::Tuic(tuic) => tuic.recv_from(buf).await,
             Self::Dns(session) => session.recv_from(buf).await,
         }
     }

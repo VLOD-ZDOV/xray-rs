@@ -6,10 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Xray-compatible VLESS over XHTTP server core"
+description = "Xray-compatible unified server and client core"
 
 [[bin]]
-name = "xray-server"
+name = "xray"
 path = "src/main.rs"
 
 [dependencies]

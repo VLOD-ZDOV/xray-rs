@@ -31,17 +31,17 @@ use crate::stats;
 use crate::vless::{self, Host, RouteRequest};
 use xray_config::Network;
 
-const CMD_WASTE: u8 = 0x00;
-const CMD_SYN: u8 = 0x01;
-const CMD_PSH: u8 = 0x02;
-const CMD_FIN: u8 = 0x03;
-const CMD_SETTINGS: u8 = 0x04;
-const CMD_ALERT: u8 = 0x05;
-const CMD_UPDATE_PADDING_SCHEME: u8 = 0x06;
-const CMD_SYNACK: u8 = 0x07;
-const CMD_HEART_REQUEST: u8 = 0x08;
-const CMD_HEART_RESPONSE: u8 = 0x09;
-const CMD_SERVER_SETTINGS: u8 = 0x0A;
+pub(crate) const CMD_WASTE: u8 = 0x00;
+pub(crate) const CMD_SYN: u8 = 0x01;
+pub(crate) const CMD_PSH: u8 = 0x02;
+pub(crate) const CMD_FIN: u8 = 0x03;
+pub(crate) const CMD_SETTINGS: u8 = 0x04;
+pub(crate) const CMD_ALERT: u8 = 0x05;
+pub(crate) const CMD_UPDATE_PADDING_SCHEME: u8 = 0x06;
+pub(crate) const CMD_SYNACK: u8 = 0x07;
+pub(crate) const CMD_HEART_REQUEST: u8 = 0x08;
+pub(crate) const CMD_HEART_RESPONSE: u8 = 0x09;
+pub(crate) const CMD_SERVER_SETTINGS: u8 = 0x0A;
 
 const MAX_STREAMS: usize = 512;
 const MAX_FRAME_PAYLOAD: usize = 65535;
@@ -100,6 +100,30 @@ impl Frame {
             data,
         })
     }
+}
+
+/// Encodes `(Host, port)` in SOCKS5 address format (`ATYP || ADDR || PORT`).
+pub fn encode_socks5_addr(host: &Host, port: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    match host {
+        Host::Ip(IpAddr::V4(ip)) => {
+            out.push(0x01);
+            out.extend_from_slice(&ip.octets());
+        }
+        Host::Domain(domain) => {
+            let bytes = domain.as_bytes();
+            let len = bytes.len().min(255);
+            out.push(0x03);
+            out.push(len as u8);
+            out.extend_from_slice(&bytes[..len]);
+        }
+        Host::Ip(IpAddr::V6(ip)) => {
+            out.push(0x04);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
+    out.extend_from_slice(&port.to_be_bytes());
+    out
 }
 
 /// Parses a SOCKS5-style address from `buf`: returns `(Host, port, consumed_bytes)`.
